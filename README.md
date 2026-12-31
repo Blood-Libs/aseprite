@@ -1,7 +1,7 @@
 # `aseprite` — Pure Blood Aseprite (`.ase` / `.aseprite`) Codec, Compositor & Writer
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/aseprite@v0.1.0 --name aseprite` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/aseprite@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Clean-room, pure **Blood `v0.0.26`** binary codec, zero-allocation RGBA32 compositor, and canonical
@@ -137,6 +137,27 @@ let bytes: Vec<u8> = wr.finish()?
 - **Cel `z_index` reordering:** `Cel.z_index` is parsed and exposed on every cel; the compositor currently composites visible layers in canonical layer order (`0..num_layers`), matching `asefile 0.3.8`.
 - **Group layer blend/opacity isolation:** following `asefile 0.3.8`, group layers propagate visibility transitively (`effective_visible`) while child layers composite directly onto the frame canvas.
 - **External tileset loading:** `ExternalFiles (0x2008)` and `Tileset` external references are parsed and exposed, but loading external files from disk is intentionally outside this pure `caps: []` codec.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `asefile` 0.3.8 using identical fixtures, identical FNV-1a 64-bit output checksums (`7590810527324344380`), ABBA interleaving, and `5×` liveness gates. Full harness and all 212 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 207-aseprite Benchmark Workload (Aseprite `.ase` / `.aseprite` Parsing, ZLIB Decompression & RGBA32 Frame Compositing)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 4.210 ms/call | 6.246 ms/call | **Blood 1.48× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2404 KiB | 2696 KiB | -11% |
+| **Native ELF binary** (stripped release) | 256.7 KiB | 414.4 KiB | -38% |
+| **Release build time** (cold) | 3.6s | 8.3s | 2.3× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 4.704 ms/call | 8.343 ms/call | **Blood 1.77× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 124.7 KiB / **47.5 KiB** | 151.9 KiB / 56.5 KiB | -16% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 90.6 KiB / **41.4 KiB** | 110.0 KiB / 47.4 KiB | -13% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=33 executed=33 passed=33 failed=0 skipped=0 refused=0` (1.10s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.48× faster natively** (`4.210 ms` vs `6.246 ms`) and **Blood is 1.77× faster in WASM32** (-13% `Oz` gz), with `0 unsafe`, `caps: []`, -38% native ELF, and -11% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
