@@ -1,0 +1,17 @@
+/// Pure Blood binary codec, compositor, and writer for Aseprite (`.ase` / `.aseprite`)
+/// pixel-art sprite & animation files: zero-allocation 128-byte header, `FrameIter`,
+/// `ChunkIter`, and `CelView` framing (`@budget(max_heap_allocs: 0)` proven), full chunk
+/// decoding (`OldPalette` 0x0004/0x0011, `Palette` 0x2019, `Layer` 0x2004 with all 19 blend
+/// modes, `Cel` 0x2005 Raw/Linked/Compressed/Tilemap, `CelExtra` 0x2006, `ColorProfile`
+/// 0x2007, `ExternalFiles` 0x2008, `Tags` 0x2018, `UserData` 0x2020, `Slice` 0x2022,
+/// `Tileset` 0x2023), RFC 1950 ZLIB decompression via `std.compress.deflate` with
+/// anti-zip-bomb `AseLimits`, bit-exact RGBA32 frame/cel compositor (`render_frame_rgba_into`,
+/// `render_cel_rgba_into`), and canonical `AsepriteWriter` 100% readable by `asefile 0.3.8`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "aseprite"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

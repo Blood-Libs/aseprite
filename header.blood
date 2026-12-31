@@ -1,0 +1,189 @@
+/// 128-byte Aseprite (`.ase` / `.aseprite`) file header parser and color depth definitions.
+///
+/// Zero heap allocations (`@budget(max_heap_allocs: 0)` proven).
+namespace aseprite
+
+/// Required magic word at bytes `4..6` of every Aseprite file header (`0xA5E0` LE).
+pub const HEADER_MAGIC: u16 = 0xA5E0u16
+/// Required magic word at bytes `4..6` of every Aseprite frame header (`0xF1FA` LE).
+pub const FRAME_MAGIC: u16 = 0xF1FAu16
+/// Fixed byte length of the Aseprite file header.
+pub const HEADER_SIZE: u64 = 128u64
+/// Fixed byte length of an Aseprite frame header.
+pub const FRAME_HEADER_SIZE: u64 = 16u64
+/// Fixed byte length of an Aseprite chunk header.
+pub const CHUNK_HEADER_SIZE: u64 = 6u64
+
+/// Header flag bit 0: layer opacity field has a valid value.
+pub const HEADER_FLAG_LAYER_OPACITY_VALID: u32 = 1u32
+/// Header flag bit 1: group layers have valid blend mode / opacity values.
+pub const HEADER_FLAG_GROUP_BLEND_VALID: u32 = 2u32
+/// Header flag bit 2: layers carry a 16-byte UUID after the layer name/tileset index.
+pub const HEADER_FLAG_LAYER_UUIDS: u32 = 4u32
+
+/// Pixel storage format declared in the 128-byte Aseprite header.
+@derive(Copy, Eq, Show)
+pub enum ColorDepth {
+    /// 8-bit indexed palette pixel (1 byte per pixel).
+    Indexed8
+    /// 16-bit grayscale + alpha pixel (2 bytes per pixel: `[value, alpha]`).
+    Grayscale16
+    /// 32-bit RGBA pixel (4 bytes per pixel: `[r, g, b, a]`).
+    Rgba32
+}
+
+/// Convert a raw Aseprite header `color_depth` (`8`, `16`, or `32`) to `ColorDepth`.
+pub fn ColorDepth.from_u16(raw: u16) -> ColorDepth fails { AseError } {
+    match raw {
+        8u16 => .Indexed8
+        16u16 => .Grayscale16
+        32u16 => .Rgba32
+        _ => fail .InvalidColorDepth { depth: raw }
+    }
+}
+
+/// Raw bits-per-pixel value written to the Aseprite file header (`8`, `16`, or `32`).
+pub fn ColorDepth.bits(d: ColorDepth) -> u16 {
+    match d {
+        .Indexed8 => 8u16
+        .Grayscale16 => 16u16
+        .Rgba32 => 32u16
+    }
+}
+
+/// Bytes occupied by one pixel in raw/compressed cel and tileset pixel buffers.
+pub fn ColorDepth.bytes_per_pixel(d: ColorDepth) -> u64 {
+    match d {
+        .Indexed8 => 1u64
+        .Grayscale16 => 2u64
+        .Rgba32 => 4u64
+    }
+}
+
+/// Parsed 128-byte Aseprite file header.
+@derive(Copy, Eq, Show)
+pub struct AseHeader {
+    pub file_size: u32
+    pub frames: u16
+    pub width: u16
+    pub height: u16
+    pub color_depth: ColorDepth
+    pub flags: u32
+    /// Deprecated per-file frame delay in milliseconds (individual frames carry `duration_ms`).
+    pub speed: u16
+    /// Palette entry index treated as transparent in non-background layers (`Indexed8` only).
+    pub transparent_index: u8
+    /// Palette color count (`0` means `256` for legacy sprites).
+    pub num_colors: u16
+    /// Pixel aspect ratio width (`0` means `1:1`).
+    pub pixel_width: u8
+    /// Pixel aspect ratio height (`0` means `1:1`).
+    pub pixel_height: u8
+    pub grid_x: i16
+    pub grid_y: i16
+    pub grid_width: u16
+    pub grid_height: u16
+}
+
+/// Parse the 128-byte Aseprite header from `data` with zero heap allocations.
+pub fn parse_header(data: [u8]) -> AseHeader fails { AseError } {
+    if data.len() < HEADER_SIZE {
+        fail .Truncated { needed: HEADER_SIZE, available: data.len() }
+    }
+    let file_size: u32 = std.bytes.load_u32_le(data, 0u64)
+    let magic: u16 = std.bytes.load_u16_le(data, 4u64)
+    if magic != HEADER_MAGIC {
+        fail .InvalidFileMagic { found: magic }
+    }
+    let frames: u16 = std.bytes.load_u16_le(data, 6u64)
+    let width: u16 = std.bytes.load_u16_le(data, 8u64)
+    let height: u16 = std.bytes.load_u16_le(data, 10u64)
+    if width == 0u16 || height == 0u16 {
+        fail .InvalidDimensions { width, height }
+    }
+    let depth_raw: u16 = std.bytes.load_u16_le(data, 12u64)
+    let color_depth: ColorDepth = ColorDepth.from_u16(depth_raw)?
+    let flags: u32 = std.bytes.load_u32_le(data, 14u64)
+    let speed: u16 = std.bytes.load_u16_le(data, 18u64)
+    // bytes 20..28 are two zero DWORD placeholders
+    let transparent_index: u8 = data[28u64]
+    // bytes 29..32 are 3 ignored bytes
+    let num_colors: u16 = std.bytes.load_u16_le(data, 32u64)
+    let pixel_width: u8 = data[34u64]
+    let pixel_height: u8 = data[35u64]
+    let grid_x: i16 = std.bytes.load_u16_le(data, 36u64).to_i16()
+    let grid_y: i16 = std.bytes.load_u16_le(data, 38u64).to_i16()
+    let grid_width: u16 = std.bytes.load_u16_le(data, 40u64)
+    let grid_height: u16 = std.bytes.load_u16_le(data, 42u64)
+    // bytes 44..128 are 84 reserved bytes
+
+    AseHeader {
+        file_size,
+        frames,
+        width,
+        height,
+        color_depth,
+        flags,
+        speed,
+        transparent_index,
+        num_colors,
+        pixel_width,
+        pixel_height,
+        grid_x,
+        grid_y,
+        grid_width,
+        grid_height,
+    }
+}
+
+/// Alias for `parse_header(data)`.
+pub fn AseHeader.parse(data: [u8]) -> AseHeader fails { AseError } {
+    parse_header(data)?
+}
+
+/// Returns true if header bit 0 (`HEADER_FLAG_LAYER_OPACITY_VALID`) is set.
+pub fn AseHeader.layer_opacity_valid(h: AseHeader) -> bool {
+    (h.flags & HEADER_FLAG_LAYER_OPACITY_VALID) != 0u32
+}
+
+/// Returns true if header bit 1 (`HEADER_FLAG_GROUP_BLEND_VALID`) is set.
+pub fn AseHeader.group_blend_valid(h: AseHeader) -> bool {
+    (h.flags & HEADER_FLAG_GROUP_BLEND_VALID) != 0u32
+}
+
+/// Returns true if header bit 2 (`HEADER_FLAG_LAYER_UUIDS`) is set.
+pub fn AseHeader.has_layer_uuids(h: AseHeader) -> bool {
+    (h.flags & HEADER_FLAG_LAYER_UUIDS) != 0u32
+}
+
+/// Effective pixel aspect ratio `(w, h)`, normalizing zero values to `(1, 1)` per spec.
+pub fn AseHeader.pixel_ratio(h: AseHeader) -> (u8, u8) {
+    if h.pixel_width == 0u8 || h.pixel_height == 0u8 {
+        (1u8, 1u8)
+    } else {
+        (h.pixel_width, h.pixel_height)
+    }
+}
+
+/// Number of pixels in one canvas frame (`width * height`).
+pub fn AseHeader.pixel_count(h: AseHeader) -> u64 {
+    h.width.to_u64() * h.height.to_u64()
+}
+
+/// Byte size of one rendered RGBA32 frame (`width * height * 4`).
+pub fn AseHeader.rgba_byte_len(h: AseHeader) -> u64 {
+    h.pixel_count() * 4u64
+}
+
+/// Validate header dimensions and frame count against `limits`.
+pub fn validate_header_limits(hdr: AseHeader, limits: AseLimits) fails { AseError } {
+    if hdr.width > limits.max_width {
+        fail .LimitExceeded { kind: .Width, value: hdr.width.to_u64(), limit: limits.max_width.to_u64() }
+    }
+    if hdr.height > limits.max_height {
+        fail .LimitExceeded { kind: .Height, value: hdr.height.to_u64(), limit: limits.max_height.to_u64() }
+    }
+    if hdr.frames > limits.max_frames {
+        fail .LimitExceeded { kind: .Frames, value: hdr.frames.to_u64(), limit: limits.max_frames.to_u64() }
+    }
+}

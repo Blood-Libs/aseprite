@@ -1,0 +1,903 @@
+/// Zero-allocation RGBA32 compositor and all 19 Aseprite blend modes, bit-exact with
+/// Aseprite's "new layer blending method" and `asefile 0.3.8`.
+///
+/// `render_frame_rgba_into` and `render_cel_rgba_into` perform zero heap allocations
+/// across RGBA32, Grayscale16, Indexed8, LinkedCel, and Tilemap layers
+/// (`@budget(max_heap_allocs: 0)` proven in the Blood BIR VM).
+namespace aseprite
+
+// ---------------------------------------------------------------------------
+// Exact Aseprite / asefile 0.3.8 Integer & Float Blend Primitives
+// ---------------------------------------------------------------------------
+
+/// Exact Aseprite `MUL_UN8(a, b)`: `((t = a * b + 0x80), ((t >> 8) + t) >> 8)`.
+@inline(always)
+pub fn mul_un8(a: u8, b: u8) -> u8 {
+    let t: u32 = a.to_u32() * b.to_u32() + 0x80u32
+    (((t >> 8u32) + t) >> 8u32).to_u8()
+}
+
+/// Exact Aseprite `DIV_UN8(a, b)`: `((a * 0xFF) + (b / 2)) / b` for `0 <= a < b <= 255`.
+@inline(always)
+pub fn div_un8(a: i32, b: i32) -> u8 {
+    let t: i32 = a * 0xFFi32
+    ((t + (b / 2i32)) / b).to_u8()
+}
+
+/// Exact Aseprite signed `blend8(back, src, opacity)` used by `rgba_blender_merge`.
+@inline(always)
+pub fn blend8(back: u8, src: u8, opacity: u8) -> u8 {
+    let a: i32 = src.to_i32() - back.to_i32()
+    let b: i32 = opacity.to_i32()
+    let t: i32 = a * b + 0x80i32
+    let r: i32 = ((t >> 8i32) + t) >> 8i32
+    (back.to_i32() + r).to_u8()
+}
+
+/// Exact Aseprite `rgba_blender_merge`.
+@inline(always)
+pub fn blend_merge(backdrop: Rgba8, src: Rgba8, opacity: u8) -> Rgba8 {
+    let res_r: u8 = if backdrop.a == 0u8 {
+        src.r
+    } else if src.a == 0u8 {
+        backdrop.r
+    } else {
+        blend8(backdrop.r, src.r, opacity)
+    }
+    let res_g: u8 = if backdrop.a == 0u8 {
+        src.g
+    } else if src.a == 0u8 {
+        backdrop.g
+    } else {
+        blend8(backdrop.g, src.g, opacity)
+    }
+    let res_b: u8 = if backdrop.a == 0u8 {
+        src.b
+    } else if src.a == 0u8 {
+        backdrop.b
+    } else {
+        blend8(backdrop.b, src.b, opacity)
+    }
+    let res_a: u8 = blend8(backdrop.a, src.a, opacity)
+    if res_a == 0u8 {
+        Rgba8.transparent()
+    } else {
+        Rgba8.new(res_r, res_g, res_b, res_a)
+    }
+}
+
+/// Exact Aseprite `rgba_blender_normal` (bit-identical to `asefile::blend::normal`).
+@inline(always)
+pub fn blend_normal(backdrop: Rgba8, src: Rgba8, opacity: u8) -> Rgba8 {
+    if backdrop.a == 0u8 {
+        let alpha: u8 = mul_un8(src.a, opacity)
+        return Rgba8.new(src.r, src.g, src.b, alpha)
+    }
+    if src.a == 0u8 {
+        return backdrop
+    }
+    let sa: i32 = mul_un8(src.a, opacity).to_i32()
+    if sa == 255i32 {
+        return Rgba8.new(src.r, src.g, src.b, 255u8)
+    }
+    let ba: i32 = backdrop.a.to_i32()
+    let res_a: i32 = sa + ba - mul_un8(backdrop.a, sa.to_u8()).to_i32()
+    let br: i32 = backdrop.r.to_i32()
+    let bg: i32 = backdrop.g.to_i32()
+    let bb: i32 = backdrop.b.to_i32()
+    let res_r: i32 = br + ((src.r.to_i32() - br) * sa) / res_a
+    let res_g: i32 = bg + ((src.g.to_i32() - bg) * sa) / res_a
+    let res_b: i32 = bb + ((src.b.to_i32() - bb) * sa) / res_a
+    Rgba8.new(res_r.to_u8(), res_g.to_u8(), res_b.to_u8(), res_a.to_u8())
+}
+
+// ---------------------------------------------------------------------------
+// Separable & Non-Separable Blend Mode Channels
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn ch_multiply(b: i32, s: i32) -> u8 {
+    mul_un8(b.to_u8(), s.to_u8())
+}
+
+@inline(always)
+priv fn ch_screen(b: i32, s: i32) -> u8 {
+    (b + s - mul_un8(b.to_u8(), s.to_u8()).to_i32()).to_u8()
+}
+
+@inline(always)
+priv fn ch_hard_light(b: i32, s: i32) -> u8 {
+    if s < 128i32 {
+        ch_multiply(b, s << 1i32)
+    } else {
+        ch_screen(b, (s << 1i32) - 255i32)
+    }
+}
+
+@inline(always)
+priv fn ch_overlay(b: i32, s: i32) -> u8 {
+    ch_hard_light(s, b)
+}
+
+@inline(always)
+priv fn ch_darken(b: i32, s: i32) -> u8 {
+    if b < s { b.to_u8() } else { s.to_u8() }
+}
+
+@inline(always)
+priv fn ch_lighten(b: i32, s: i32) -> u8 {
+    if b > s { b.to_u8() } else { s.to_u8() }
+}
+
+@inline(always)
+priv fn ch_color_dodge(b: i32, s: i32) -> u8 {
+    if b == 0i32 {
+        return 0u8
+    }
+    let inv: i32 = 255i32 - s
+    if b >= inv {
+        255u8
+    } else {
+        div_un8(b, inv)
+    }
+}
+
+@inline(always)
+priv fn ch_color_burn(b: i32, s: i32) -> u8 {
+    if b == 255i32 {
+        return 255u8
+    }
+    let inv_b: i32 = 255i32 - b
+    if inv_b >= s {
+        0u8
+    } else {
+        (255i32 - div_un8(inv_b, s).to_i32()).to_u8()
+    }
+}
+
+@inline(always)
+priv fn ch_soft_light(b_i: i32, s_i: i32) -> u8 {
+    let b: f64 = b_i.to_f64() / 255.0
+    let s: f64 = s_i.to_f64() / 255.0
+    let d: f64 = if b <= 0.25 {
+        ((16.0 * b - 12.0) * b + 4.0) * b
+    } else {
+        b.sqrt()
+    }
+    let r: f64 = if s <= 0.5 {
+        b - (1.0 - 2.0 * s) * b * (1.0 - b)
+    } else {
+        b + (2.0 * s - 1.0) * (d - b)
+    }
+    (r * 255.0 + 0.5).to_u32().to_u8()
+}
+
+@inline(always)
+priv fn ch_difference(b: i32, s: i32) -> u8 {
+    if b >= s { (b - s).to_u8() } else { (s - b).to_u8() }
+}
+
+@inline(always)
+priv fn ch_exclusion(b: i32, s: i32) -> u8 {
+    let t: i32 = mul_un8(b.to_u8(), s.to_u8()).to_i32()
+    (b + s - 2i32 * t).to_u8()
+}
+
+@inline(always)
+priv fn ch_addition(b: i32, s: i32) -> u8 {
+    let sum: i32 = b + s
+    if sum > 255i32 { 255u8 } else { sum.to_u8() }
+}
+
+@inline(always)
+priv fn ch_subtract(b: i32, s: i32) -> u8 {
+    let diff: i32 = b - s
+    if diff < 0i32 { 0u8 } else { diff.to_u8() }
+}
+
+@inline(always)
+priv fn ch_divide(b: i32, s: i32) -> u8 {
+    if b == 0i32 {
+        0u8
+    } else if b >= s {
+        255u8
+    } else {
+        div_un8(b, s)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HSL Non-Separable Blend Modes (Aseprite / asefile Exact Compatibility)
+// ---------------------------------------------------------------------------
+
+priv fn f64_min(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+priv fn f64_max(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+@inline(always)
+priv fn clamp_f64_to_u8(x: f64) -> u8 {
+    let i: i32 = x.to_i32()
+    if i <= 0i32 { 0u8 } else if i >= 255i32 { 255u8 } else { i.to_u8() }
+}
+
+priv fn hsl_sat(r: f64, g: f64, b: f64) -> f64 {
+    f64_max(r, f64_max(g, b)) - f64_min(r, f64_min(g, b))
+}
+
+priv fn hsl_lum(r: f64, g: f64, b: f64) -> f64 {
+    0.3 * r + 0.59 * g + 0.11 * b
+}
+
+priv fn hsl_clip_color(r0: f64, g0: f64, b0: f64) -> (f64, f64, f64) {
+    let r: f64 = r0
+    let g: f64 = g0
+    let b: f64 = b0
+    let lum: f64 = hsl_lum(r, g, b)
+    let lo: f64 = f64_min(r, f64_min(g, b))
+    let hi: f64 = f64_max(r, f64_max(g, b))
+    if lo < 0.0 {
+        r = lum + (((r - lum) * lum) / (lum - lo))
+        g = lum + (((g - lum) * lum) / (lum - lo))
+        b = lum + (((b - lum) * lum) / (lum - lo))
+    }
+    if hi > 1.0 {
+        r = lum + (((r - lum) * (1.0 - lum)) / (hi - lum))
+        g = lum + (((g - lum) * (1.0 - lum)) / (hi - lum))
+        b = lum + (((b - lum) * (1.0 - lum)) / (hi - lum))
+    }
+    (r, g, b)
+}
+
+priv fn hsl_set_lum(r: f64, g: f64, b: f64, lum: f64) -> (f64, f64, f64) {
+    let d: f64 = lum - hsl_lum(r, g, b)
+    hsl_clip_color(r + d, g + d, b + d)
+}
+
+/// Exact Aseprite/asefile `static_sort3_orig` (preserves tie-breaking parity).
+priv fn hsl_sort3_aseprite(r: f64, g: f64, b: f64) -> (u64, u64, u64) {
+    let lo: u64 = if r < f64_min(g, b) {
+        0u64
+    } else if g < b {
+        1u64
+    } else {
+        2u64
+    }
+    let hi: u64 = if r > f64_max(g, b) {
+        0u64
+    } else if g > b {
+        1u64
+    } else {
+        2u64
+    }
+    let mid: u64 = if r > g {
+        if g > b { 1u64 } else if r > b { 2u64 } else { 0u64 }
+    } else if g > b {
+        if b > r { 2u64 } else { 0u64 }
+    } else {
+        1u64
+    }
+    (lo, mid, hi)
+}
+
+priv fn hsl_set_sat(r: f64, g: f64, b: f64, sat: f64) -> (f64, f64, f64) {
+    let col: [f64; 3] = [r, g, b]
+    let (lo, mid, hi) = hsl_sort3_aseprite(r, g, b)
+    if col[hi] > col[lo] {
+        col[mid] = ((col[mid] - col[lo]) * sat) / (col[hi] - col[lo])
+        col[hi] = sat
+    } else {
+        col[mid] = 0.0
+        col[hi] = 0.0
+    }
+    col[lo] = 0.0
+    (col[0u64], col[1u64], col[2u64])
+}
+
+priv fn baseline_blend(backdrop: Rgba8, src: Rgba8, opacity: u8, mode: BlendMode) -> Rgba8 {
+    let br: i32 = backdrop.r.to_i32()
+    let bg: i32 = backdrop.g.to_i32()
+    let bb: i32 = backdrop.b.to_i32()
+    let sr: i32 = src.r.to_i32()
+    let sg: i32 = src.g.to_i32()
+    let sb: i32 = src.b.to_i32()
+
+    let blended_src: Rgba8 = match mode {
+        .Normal => return blend_normal(backdrop, src, opacity)
+        .Multiply => Rgba8.new(ch_multiply(br, sr), ch_multiply(bg, sg), ch_multiply(bb, sb), src.a)
+        .Screen => Rgba8.new(ch_screen(br, sr), ch_screen(bg, sg), ch_screen(bb, sb), src.a)
+        .Overlay => Rgba8.new(ch_overlay(br, sr), ch_overlay(bg, sg), ch_overlay(bb, sb), src.a)
+        .Darken => Rgba8.new(ch_darken(br, sr), ch_darken(bg, sg), ch_darken(bb, sb), src.a)
+        .Lighten => Rgba8.new(ch_lighten(br, sr), ch_lighten(bg, sg), ch_lighten(bb, sb), src.a)
+        .ColorDodge => Rgba8.new(ch_color_dodge(br, sr), ch_color_dodge(bg, sg), ch_color_dodge(bb, sb), src.a)
+        .ColorBurn => Rgba8.new(ch_color_burn(br, sr), ch_color_burn(bg, sg), ch_color_burn(bb, sb), src.a)
+        .HardLight => Rgba8.new(ch_hard_light(br, sr), ch_hard_light(bg, sg), ch_hard_light(bb, sb), src.a)
+        .SoftLight => Rgba8.new(ch_soft_light(br, sr), ch_soft_light(bg, sg), ch_soft_light(bb, sb), src.a)
+        .Difference => Rgba8.new(ch_difference(br, sr), ch_difference(bg, sg), ch_difference(bb, sb), src.a)
+        .Exclusion => Rgba8.new(ch_exclusion(br, sr), ch_exclusion(bg, sg), ch_exclusion(bb, sb), src.a)
+        .Addition => Rgba8.new(ch_addition(br, sr), ch_addition(bg, sg), ch_addition(bb, sb), src.a)
+        .Subtract => Rgba8.new(ch_subtract(br, sr), ch_subtract(bg, sg), ch_subtract(bb, sb), src.a)
+        .Divide => Rgba8.new(ch_divide(br, sr), ch_divide(bg, sg), ch_divide(bb, sb), src.a)
+        .Hue => {
+            let brf: f64 = br.to_f64() / 255.0
+            let bgf: f64 = bg.to_f64() / 255.0
+            let bbf: f64 = bb.to_f64() / 255.0
+            let sat: f64 = hsl_sat(brf, bgf, bbf)
+            let lum: f64 = hsl_lum(brf, bgf, bbf)
+            let (r1, g1, b1) = hsl_set_sat(sr.to_f64() / 255.0, sg.to_f64() / 255.0, sb.to_f64() / 255.0, sat)
+            let (r2, g2, b2) = hsl_set_lum(r1, g1, b1, lum)
+            Rgba8.new(clamp_f64_to_u8(r2 * 255.0), clamp_f64_to_u8(g2 * 255.0), clamp_f64_to_u8(b2 * 255.0), src.a)
+        }
+        .Saturation => {
+            let sat: f64 = hsl_sat(sr.to_f64() / 255.0, sg.to_f64() / 255.0, sb.to_f64() / 255.0)
+            let brf: f64 = br.to_f64() / 255.0
+            let bgf: f64 = bg.to_f64() / 255.0
+            let bbf: f64 = bb.to_f64() / 255.0
+            let lum: f64 = hsl_lum(brf, bgf, bbf)
+            let (r1, g1, b1) = hsl_set_sat(brf, bgf, bbf, sat)
+            let (r2, g2, b2) = hsl_set_lum(r1, g1, b1, lum)
+            Rgba8.new(clamp_f64_to_u8(r2 * 255.0), clamp_f64_to_u8(g2 * 255.0), clamp_f64_to_u8(b2 * 255.0), src.a)
+        }
+        .Color => {
+            let lum: f64 = hsl_lum(br.to_f64() / 255.0, bg.to_f64() / 255.0, bb.to_f64() / 255.0)
+            let (r2, g2, b2) = hsl_set_lum(sr.to_f64() / 255.0, sg.to_f64() / 255.0, sb.to_f64() / 255.0, lum)
+            Rgba8.new(clamp_f64_to_u8(r2 * 255.0), clamp_f64_to_u8(g2 * 255.0), clamp_f64_to_u8(b2 * 255.0), src.a)
+        }
+        .Luminosity => {
+            let lum: f64 = hsl_lum(sr.to_f64() / 255.0, sg.to_f64() / 255.0, sb.to_f64() / 255.0)
+            let (r2, g2, b2) = hsl_set_lum(br.to_f64() / 255.0, bg.to_f64() / 255.0, bb.to_f64() / 255.0, lum)
+            Rgba8.new(clamp_f64_to_u8(r2 * 255.0), clamp_f64_to_u8(g2 * 255.0), clamp_f64_to_u8(b2 * 255.0), src.a)
+        }
+    }
+    blend_normal(backdrop, blended_src, opacity)
+}
+
+/// Composite `src` over `backdrop` with effective `opacity` using any of the 19 Aseprite `BlendMode`s.
+/// Exact port of Aseprite's "new layer blending method" (`asefile 0.3.8` bit-exact).
+@inline(always)
+pub fn blend_pixel(backdrop: Rgba8, src: Rgba8, opacity: u8, mode: BlendMode) -> Rgba8 {
+    if mode is .Normal {
+        return blend_normal(backdrop, src, opacity)
+    }
+    if backdrop.a == 0u8 {
+        return blend_normal(backdrop, src, opacity)
+    }
+    let norm: Rgba8 = blend_normal(backdrop, src, opacity)
+    let bl: Rgba8 = baseline_blend(backdrop, src, opacity, mode)
+    let ba: u8 = backdrop.a
+    let norm_to_blend: Rgba8 = blend_merge(norm, bl, ba)
+    let src_total_alpha: u8 = mul_un8(src.a, opacity)
+    let comp_alpha: u8 = mul_un8(ba, src_total_alpha)
+    blend_merge(norm_to_blend, bl, comp_alpha)
+}
+
+// ---------------------------------------------------------------------------
+// Stack-Allocated Palette LUT for Zero-Alloc Indexed8 Rendering
+// ---------------------------------------------------------------------------
+
+priv fn build_indexed_lut(
+    file: AsepriteFile,
+    layer_is_background: bool,
+    mut lut: [u32; 256],
+) {
+    let transp: u8 = file.header.transparent_index
+    if file.palette is .Some(pal) {
+        let limit: u64 = if pal.present.len() < 256u64 { pal.present.len() } else { 256u64 }
+        let i: u64 = 0u64
+        while i < limit {
+            if pal.present[i] != 0u8 {
+                let c: Rgba8 = pal.colors[i]
+                let a: u8 = if !layer_is_background && i.to_u8() == transp {
+                    0u8
+                } else {
+                    c.a
+                }
+                lut[i] = Rgba8.new(c.r, c.g, c.b, a).to_u32_le()
+            } else {
+                lut[i] = 0u32
+            }
+            i += 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// High-Speed Zero-Alloc Cel Compositing Helpers
+// ---------------------------------------------------------------------------
+
+priv fn composite_rgba_pixels_normal(
+    src_px: [u8],
+    cel_w: i32,
+    cel_x: i32,
+    cel_y: i32,
+    clip_x0: i32,
+    clip_y0: i32,
+    clip_x1: i32,
+    clip_y1: i32,
+    canvas_w: u64,
+    opacity: u8,
+    mut rgba_out: [u8],
+) {
+    let y: i32 = clip_y0
+    while y < clip_y1 {
+        let src_row_base: u64 = ((y - cel_y) * cel_w + (clip_x0 - cel_x)).to_u64() * 4u64
+        let dst_row_base: u64 = (y.to_u64() * canvas_w + clip_x0.to_u64()) * 4u64
+        let cols: u64 = (clip_x1 - clip_x0).to_u64()
+        let col: u64 = 0u64
+        while col < cols {
+            let sp: u64 = src_row_base + col * 4u64
+            let dp: u64 = dst_row_base + col * 4u64
+            let src_word: u32 = std.bytes.load_u32_le(src_px, sp)
+            let sa_raw: u8 = ((src_word >> 24u32) & 0xFFu32).to_u8()
+            if opacity == 255u8 && sa_raw == 255u8 {
+                std.bytes.store_u32_le_slice(mut rgba_out, dp, src_word)
+            } else {
+                let dst_word: u32 = std.bytes.load_u32_le(rgba_out, dp)
+                let back: Rgba8 = Rgba8.from_u32_le(dst_word)
+                let src: Rgba8 = Rgba8.from_u32_le(src_word)
+                let out_px: Rgba8 = blend_normal(back, src, opacity)
+                std.bytes.store_u32_le_slice(mut rgba_out, dp, out_px.to_u32_le())
+            }
+            col += 1u64
+        }
+        y += 1i32
+    }
+}
+
+priv fn composite_indexed_pixels_normal(
+    src_px: [u8],
+    lut: [u32; 256],
+    cel_w: i32,
+    cel_x: i32,
+    cel_y: i32,
+    clip_x0: i32,
+    clip_y0: i32,
+    clip_x1: i32,
+    clip_y1: i32,
+    canvas_w: u64,
+    opacity: u8,
+    mut rgba_out: [u8],
+) {
+    let y: i32 = clip_y0
+    while y < clip_y1 {
+        let src_row_base: u64 = ((y - cel_y) * cel_w + (clip_x0 - cel_x)).to_u64()
+        let dst_row_base: u64 = (y.to_u64() * canvas_w + clip_x0.to_u64()) * 4u64
+        let cols: u64 = (clip_x1 - clip_x0).to_u64()
+        let col: u64 = 0u64
+        while col < cols {
+            let src_word: u32 = lut[src_px[src_row_base + col].to_u64()]
+            let dp: u64 = dst_row_base + col * 4u64
+            let sa_raw: u8 = ((src_word >> 24u32) & 0xFFu32).to_u8()
+            if opacity == 255u8 && sa_raw == 255u8 {
+                std.bytes.store_u32_le_slice(mut rgba_out, dp, src_word)
+            } else {
+                let dst_word: u32 = std.bytes.load_u32_le(rgba_out, dp)
+                let back: Rgba8 = Rgba8.from_u32_le(dst_word)
+                let src: Rgba8 = Rgba8.from_u32_le(src_word)
+                let out_px: Rgba8 = blend_normal(back, src, opacity)
+                std.bytes.store_u32_le_slice(mut rgba_out, dp, out_px.to_u32_le())
+            }
+            col += 1u64
+        }
+        y += 1i32
+    }
+}
+
+priv fn composite_grayscale_pixels_normal(
+    src_px: [u8],
+    cel_w: i32,
+    cel_x: i32,
+    cel_y: i32,
+    clip_x0: i32,
+    clip_y0: i32,
+    clip_x1: i32,
+    clip_y1: i32,
+    canvas_w: u64,
+    opacity: u8,
+    mut rgba_out: [u8],
+) {
+    let y: i32 = clip_y0
+    while y < clip_y1 {
+        let src_row_base: u64 = ((y - cel_y) * cel_w + (clip_x0 - cel_x)).to_u64() * 2u64
+        let dst_row_base: u64 = (y.to_u64() * canvas_w + clip_x0.to_u64()) * 4u64
+        let cols: u64 = (clip_x1 - clip_x0).to_u64()
+        let col: u64 = 0u64
+        while col < cols {
+            let sp: u64 = src_row_base + col * 2u64
+            let val: u8 = src_px[sp]
+            let a: u8 = src_px[sp + 1u64]
+            let dp: u64 = dst_row_base + col * 4u64
+            let src: Rgba8 = Rgba8.new(val, val, val, a)
+            if opacity == 255u8 && a == 255u8 {
+                std.bytes.store_u32_le_slice(mut rgba_out, dp, src.to_u32_le())
+            } else {
+                let dst_word: u32 = std.bytes.load_u32_le(rgba_out, dp)
+                let back: Rgba8 = Rgba8.from_u32_le(dst_word)
+                let out_px: Rgba8 = blend_normal(back, src, opacity)
+                std.bytes.store_u32_le_slice(mut rgba_out, dp, out_px.to_u32_le())
+            }
+            col += 1u64
+        }
+        y += 1i32
+    }
+}
+
+priv fn composite_image_cel_general(
+    file: AsepriteFile,
+    src_px: [u8],
+    cel_w: i32,
+    cel_x: i32,
+    cel_y: i32,
+    clip_x0: i32,
+    clip_y0: i32,
+    clip_x1: i32,
+    clip_y1: i32,
+    canvas_w: u64,
+    layer_is_bg: bool,
+    opacity: u8,
+    mode: BlendMode,
+    mut rgba_out: [u8],
+) {
+    let depth: ColorDepth = file.header.color_depth
+    if depth is .Indexed8 {
+        let lut: [u32; 256] = [0u32; 256]
+        build_indexed_lut(file, layer_is_bg, mut lut)
+        if mode is .Normal {
+            composite_indexed_pixels_normal(
+                src_px, lut, cel_w, cel_x, cel_y, clip_x0, clip_y0, clip_x1, clip_y1, canvas_w, opacity, mut rgba_out,
+            )
+            return
+        }
+        let y: i32 = clip_y0
+        while y < clip_y1 {
+            let src_row: u64 = ((y - cel_y) * cel_w + (clip_x0 - cel_x)).to_u64()
+            let dst_row: u64 = (y.to_u64() * canvas_w + clip_x0.to_u64()) * 4u64
+            let cols: u64 = (clip_x1 - clip_x0).to_u64()
+            let col: u64 = 0u64
+            while col < cols {
+                let src: Rgba8 = Rgba8.from_u32_le(lut[src_px[src_row + col].to_u64()])
+                let dp: u64 = dst_row + col * 4u64
+                let back: Rgba8 = Rgba8.from_u32_le(std.bytes.load_u32_le(rgba_out, dp))
+                let out_px: Rgba8 = blend_pixel(back, src, opacity, mode)
+                std.bytes.store_u32_le_slice(mut rgba_out, dp, out_px.to_u32_le())
+                col += 1u64
+            }
+            y += 1i32
+        }
+        return
+    }
+
+    if depth is .Rgba32 {
+        if mode is .Normal {
+            composite_rgba_pixels_normal(
+                src_px, cel_w, cel_x, cel_y, clip_x0, clip_y0, clip_x1, clip_y1, canvas_w, opacity, mut rgba_out,
+            )
+            return
+        }
+        let y: i32 = clip_y0
+        while y < clip_y1 {
+            let src_row: u64 = ((y - cel_y) * cel_w + (clip_x0 - cel_x)).to_u64() * 4u64
+            let dst_row: u64 = (y.to_u64() * canvas_w + clip_x0.to_u64()) * 4u64
+            let cols: u64 = (clip_x1 - clip_x0).to_u64()
+            let col: u64 = 0u64
+            while col < cols {
+                let sp: u64 = src_row + col * 4u64
+                let dp: u64 = dst_row + col * 4u64
+                let src: Rgba8 = Rgba8.from_u32_le(std.bytes.load_u32_le(src_px, sp))
+                let back: Rgba8 = Rgba8.from_u32_le(std.bytes.load_u32_le(rgba_out, dp))
+                let out_px: Rgba8 = blend_pixel(back, src, opacity, mode)
+                std.bytes.store_u32_le_slice(mut rgba_out, dp, out_px.to_u32_le())
+                col += 1u64
+            }
+            y += 1i32
+        }
+        return
+    }
+
+    // Grayscale16
+    if mode is .Normal {
+        composite_grayscale_pixels_normal(
+            src_px, cel_w, cel_x, cel_y, clip_x0, clip_y0, clip_x1, clip_y1, canvas_w, opacity, mut rgba_out,
+        )
+        return
+    }
+    let y: i32 = clip_y0
+    while y < clip_y1 {
+        let src_row: u64 = ((y - cel_y) * cel_w + (clip_x0 - cel_x)).to_u64() * 2u64
+        let dst_row: u64 = (y.to_u64() * canvas_w + clip_x0.to_u64()) * 4u64
+        let cols: u64 = (clip_x1 - clip_x0).to_u64()
+        let col: u64 = 0u64
+        while col < cols {
+            let sp: u64 = src_row + col * 2u64
+            let v: u8 = src_px[sp]
+            let src: Rgba8 = Rgba8.new(v, v, v, src_px[sp + 1u64])
+            let dp: u64 = dst_row + col * 4u64
+            let back: Rgba8 = Rgba8.from_u32_le(std.bytes.load_u32_le(rgba_out, dp))
+            let out_px: Rgba8 = blend_pixel(back, src, opacity, mode)
+            std.bytes.store_u32_le_slice(mut rgba_out, dp, out_px.to_u32_le())
+            col += 1u64
+        }
+        y += 1i32
+    }
+}
+
+priv fn fetch_pixel_as_rgba(
+    depth: ColorDepth,
+    pool: [u8],
+    pixel_index: u64,
+    lut: [u32; 256],
+) -> Rgba8 {
+    match depth {
+        .Rgba32 => Rgba8.from_u32_le(std.bytes.load_u32_le(pool, pixel_index * 4u64))
+        .Grayscale16 => {
+            let v: u8 = pool[pixel_index * 2u64]
+            Rgba8.new(v, v, v, pool[pixel_index * 2u64 + 1u64])
+        }
+        .Indexed8 => Rgba8.from_u32_le(lut[pool[pixel_index].to_u64()])
+    }
+}
+
+priv fn composite_tilemap_cel(
+    file: AsepriteFile,
+    cel_idx: u64,
+    layer_idx: u64,
+    mut rgba_out: [u8],
+) fails { AseError } {
+    let .Tilemap { tileset_index } = file.layers[layer_idx].layer_type else {
+        fail .InvalidTilemap { detail: layer_idx.to_u32() }
+    }
+    let .Some(ts_idx) = file.find_tileset_index(tileset_index) else {
+        fail .InvalidTilemap { detail: tileset_index }
+    }
+    if !file.tilesets[ts_idx].has_embedded_tiles {
+        return
+    }
+    let .Some(tm_hdr) = file.cels[cel_idx].tilemap else {
+        fail .InvalidTilemap { detail: layer_idx.to_u32() }
+    }
+
+    let tw: i32 = file.tilesets[ts_idx].tile_width.to_i32()
+    let th: i32 = file.tilesets[ts_idx].tile_height.to_i32()
+    let num_tiles: u32 = file.tilesets[ts_idx].num_tiles
+    let ts_start: u64 = file.tilesets[ts_idx].data_offset
+    let ts_end: u64 = ts_start + file.tilesets[ts_idx].data_len
+    let ts_pool: [u8] = file.tileset_pixel_pool.view_of()[ts_start..ts_end]
+    let px_per_tile: u64 = tw.to_u64() * th.to_u64()
+
+    let lut: [u32; 256] = [0u32; 256]
+    if file.header.color_depth is .Indexed8 {
+        build_indexed_lut(file, false, mut lut)
+    }
+
+    let tiles: [u32] = file.cel_tiles(cel_idx)
+    let cel_x: i32 = file.cels[cel_idx].x.to_i32()
+    let cel_y: i32 = file.cels[cel_idx].y.to_i32()
+    let opacity: u8 = mul_un8(file.layers[layer_idx].opacity, file.cels[cel_idx].opacity)
+    let mode: BlendMode = file.layers[layer_idx].blend_mode
+    let cw: i32 = file.header.width.to_i32()
+    let ch: i32 = file.header.height.to_i32()
+    let cw_u64: u64 = file.header.width.to_u64()
+    let depth: ColorDepth = file.header.color_depth
+
+    let tm_w: i32 = tm_hdr.width_tiles.to_i32()
+    let tm_h: i32 = tm_hdr.height_tiles.to_i32()
+    let ty: i32 = 0i32
+    while ty < tm_h {
+        let tx: i32 = 0i32
+        while tx < tm_w {
+            let raw_tile: u32 = tiles[(ty * tm_w + tx).to_u64()]
+            let tile_id: u32 = raw_tile & tm_hdr.bitmask_tile_id
+            if tile_id < num_tiles {
+                let flip_x: bool = (raw_tile & tm_hdr.bitmask_x_flip) != 0u32
+                let flip_y: bool = (raw_tile & tm_hdr.bitmask_y_flip) != 0u32
+                let flip_d: bool = (raw_tile & tm_hdr.bitmask_diag_flip) != 0u32
+                let tile_base: u64 = tile_id.to_u64() * px_per_tile
+                let py: i32 = 0i32
+                while py < th {
+                    let img_y: i32 = ty * th + py + cel_y
+                    if img_y >= 0i32 && img_y < ch {
+                        let px: i32 = 0i32
+                        while px < tw {
+                            let img_x: i32 = tx * tw + px + cel_x
+                            if img_x >= 0i32 && img_x < cw {
+                                let sx0: i32 = if flip_x { tw - 1i32 - px } else { px }
+                                let sy0: i32 = if flip_y { th - 1i32 - py } else { py }
+                                let sx: i32 = if flip_d && tw == th { sy0 } else { sx0 }
+                                let sy: i32 = if flip_d && tw == th { sx0 } else { sy0 }
+                                let src: Rgba8 = fetch_pixel_as_rgba(
+                                    depth,
+                                    ts_pool,
+                                    tile_base + (sy * tw + sx).to_u64(),
+                                    lut,
+                                )
+                                let dp: u64 = (img_y.to_u64() * cw_u64 + img_x.to_u64()) * 4u64
+                                let back: Rgba8 = Rgba8.from_u32_le(std.bytes.load_u32_le(rgba_out, dp))
+                                let out_px: Rgba8 = blend_pixel(back, src, opacity, mode)
+                                std.bytes.store_u32_le_slice(mut rgba_out, dp, out_px.to_u32_le())
+                            }
+                            px += 1i32
+                        }
+                    }
+                    py += 1i32
+                }
+            }
+            tx += 1i32
+        }
+        ty += 1i32
+    }
+}
+
+/// Composite a single resolved cel (following `LinkedCel` once) onto `rgba_out`.
+priv fn composite_cel_onto(
+    file: AsepriteFile,
+    cel_idx0: u64,
+    mut rgba_out: [u8],
+) fails { AseError } {
+    let cel_idx: u64 = cel_idx0
+    if file.cels[cel_idx].kind is .LinkedCel {
+        let target_frame: u16 = file.cels[cel_idx].linked_frame
+        let layer_idx_u16: u16 = file.cels[cel_idx].layer_index
+        let .Some(resolved) = file.cel_index(target_frame, layer_idx_u16) else {
+            return
+        }
+        cel_idx = resolved
+    }
+
+    let layer_idx: u64 = file.cels[cel_idx].layer_index.to_u64()
+    if file.cels[cel_idx].kind is .CompressedTilemap {
+        composite_tilemap_cel(file, cel_idx, layer_idx, mut rgba_out)?
+        return
+    }
+
+    let cel_w: i32 = file.cels[cel_idx].width.to_i32()
+    let cel_h: i32 = file.cels[cel_idx].height.to_i32()
+    if cel_w <= 0i32 || cel_h <= 0i32 {
+        return
+    }
+    let cel_x: i32 = file.cels[cel_idx].x.to_i32()
+    let cel_y: i32 = file.cels[cel_idx].y.to_i32()
+    let canvas_w: i32 = file.header.width.to_i32()
+    let canvas_h: i32 = file.header.height.to_i32()
+
+    let clip_x0: i32 = if cel_x > 0i32 { cel_x } else { 0i32 }
+    let clip_y0: i32 = if cel_y > 0i32 { cel_y } else { 0i32 }
+    let end_x: i32 = cel_x + cel_w
+    let end_y: i32 = cel_y + cel_h
+    let clip_x1: i32 = if end_x < canvas_w { end_x } else { canvas_w }
+    let clip_y1: i32 = if end_y < canvas_h { end_y } else { canvas_h }
+    if clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
+        return
+    }
+
+    let opacity: u8 = mul_un8(file.layers[layer_idx].opacity, file.cels[cel_idx].opacity)
+    let mode: BlendMode = file.layers[layer_idx].blend_mode
+    let layer_is_bg: bool = file.layers[layer_idx].is_background()
+    let src_px: [u8] = file.cel_pixels(cel_idx)
+
+    composite_image_cel_general(
+        file,
+        src_px,
+        cel_w,
+        cel_x,
+        cel_y,
+        clip_x0,
+        clip_y0,
+        clip_x1,
+        clip_y1,
+        file.header.width.to_u64(),
+        layer_is_bg,
+        opacity,
+        mode,
+        mut rgba_out,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Public Zero-Alloc & Allocating Render Entrypoints
+// ---------------------------------------------------------------------------
+
+/// Render a single `(frame_idx, layer_idx)` cel into caller-owned `rgba_out` (`width * height * 4` bytes).
+/// Clears `rgba_out` to transparent black before drawing. Performs zero heap allocations.
+pub fn render_cel_rgba_into(
+    file: AsepriteFile,
+    frame_idx: u16,
+    layer_idx: u16,
+    mut rgba_out: [u8],
+) fails { AseError } {
+    if frame_idx >= file.header.frames {
+        fail .FrameOutOfBounds { frame: frame_idx, total: file.header.frames }
+    }
+    if layer_idx.to_u64() >= file.layers.len() {
+        fail .LayerOutOfBounds { layer: layer_idx, total: file.layers.len().to_u32() }
+    }
+    let needed: u64 = file.header.rgba_byte_len()
+    if rgba_out.len() < needed {
+        fail .BufferTooSmall { needed, available: rgba_out.len() }
+    }
+    fill_bytes_fast(mut rgba_out[0u64..needed], 0u8)
+    if file.cel_index(frame_idx, layer_idx) is .Some(cidx) {
+        composite_cel_onto(file, cidx, mut rgba_out[0u64..needed])?
+    }
+}
+
+/// Composite all visible layers of `frame_idx` into caller-owned `rgba_out` (`width * height * 4` bytes).
+/// Clears `rgba_out` to transparent black, resolves `LinkedCel`s, converts `Indexed8` and `Grayscale16`,
+/// applies `mul_un8(layer.opacity, cel.opacity)` and each layer's `BlendMode`. Performs zero heap allocations.
+pub fn render_frame_rgba_into(
+    file: AsepriteFile,
+    frame_idx: u16,
+    mut rgba_out: [u8],
+) fails { AseError } {
+    if frame_idx >= file.header.frames {
+        fail .FrameOutOfBounds { frame: frame_idx, total: file.header.frames }
+    }
+    let needed: u64 = file.header.rgba_byte_len()
+    if rgba_out.len() < needed {
+        fail .BufferTooSmall { needed, available: rgba_out.len() }
+    }
+    fill_bytes_fast(mut rgba_out[0u64..needed], 0u8)
+
+    let nl: u64 = file.layers.len()
+    let row_base: u64 = frame_idx.to_u64() * nl
+    let li: u64 = 0u64
+    while li < nl {
+        if file.layers[li].effective_visible {
+            let slot: i32 = file.cel_grid[row_base + li]
+            if slot >= 0i32 {
+                composite_cel_onto(file, slot.to_u64(), mut rgba_out[0u64..needed])?
+            }
+        }
+        li += 1u64
+    }
+}
+
+/// Allocate and render a complete composited RGBA32 frame (`width * height * 4` bytes).
+pub fn render_frame_rgba(file: AsepriteFile, frame_idx: u16) -> Vec<u8> fails { AseError } {
+    let out: Vec<u8> = Vec.filled<u8>(file.header.rgba_byte_len(), 0u8)
+    let slice: [u8] = out.view_of_mut()
+    render_frame_rgba_into(file, frame_idx, mut slice)?
+    out
+}
+
+/// Allocate and render a single cel onto a full canvas RGBA32 buffer (`width * height * 4` bytes).
+pub fn render_cel_rgba(file: AsepriteFile, frame_idx: u16, layer_idx: u16) -> Vec<u8> fails { AseError } {
+    let out: Vec<u8> = Vec.filled<u8>(file.header.rgba_byte_len(), 0u8)
+    let slice: [u8] = out.view_of_mut()
+    render_cel_rgba_into(file, frame_idx, layer_idx, mut slice)?
+    out
+}
+
+/// Render a single tile from an embedded tileset into caller-owned `rgba_out` (`tile_width * tile_height * 4`).
+pub fn render_tileset_tile_rgba_into(
+    file: AsepriteFile,
+    tileset_id: u32,
+    tile_index: u32,
+    mut rgba_out: [u8],
+) fails { AseError } {
+    let .Some(ts_idx) = file.find_tileset_index(tileset_id) else {
+        fail .InvalidTilemap { detail: tileset_id }
+    }
+    if !file.tilesets[ts_idx].has_embedded_tiles || tile_index >= file.tilesets[ts_idx].num_tiles {
+        fail .InvalidTilemap { detail: tile_index }
+    }
+    let tw: u64 = file.tilesets[ts_idx].tile_width.to_u64()
+    let th: u64 = file.tilesets[ts_idx].tile_height.to_u64()
+    let px_per_tile: u64 = tw * th
+    let needed: u64 = px_per_tile * 4u64
+    if rgba_out.len() < needed {
+        fail .BufferTooSmall { needed, available: rgba_out.len() }
+    }
+    let lut: [u32; 256] = [0u32; 256]
+    if file.header.color_depth is .Indexed8 {
+        build_indexed_lut(file, false, mut lut)
+    }
+    let ts_start: u64 = file.tilesets[ts_idx].data_offset
+    let ts_end: u64 = ts_start + file.tilesets[ts_idx].data_len
+    let ts_pool: [u8] = file.tileset_pixel_pool.view_of()[ts_start..ts_end]
+    let base: u64 = tile_index.to_u64() * px_per_tile
+    let depth: ColorDepth = file.header.color_depth
+    let i: u64 = 0u64
+    while i < px_per_tile {
+        let px: Rgba8 = fetch_pixel_as_rgba(depth, ts_pool, base + i, lut)
+        std.bytes.store_u32_le_slice(mut rgba_out, i * 4u64, px.to_u32_le())
+        i += 1u64
+    }
+}

@@ -1,0 +1,1143 @@
+/// Full Aseprite (`.ase` / `.aseprite`) binary parser with anti-zip-bomb `AseLimits`,
+/// reusable `AseDecoder` (`std.compress.deflate.InflateScratch` + pixel arena reuse),
+/// and complete chunk coverage (OldPalette 0x0004/0x0011, Palette 0x2019, Layer 0x2004,
+/// Cel 0x2005 Raw/Linked/Compressed/Tilemap, CelExtra 0x2006, ColorProfile 0x2007,
+/// ExternalFiles 0x2008, Tags 0x2018, UserData 0x2020, Slice 0x2022, Tileset 0x2023).
+namespace aseprite
+
+/// Tracks which entity the next `UserData (0x2020)` chunk attaches to.
+@derive(Copy, Eq, Show)
+priv enum UserDataTarget {
+    None
+    Sprite
+    Layer { priv idx: u64 }
+    Cel { priv idx: u64 }
+    Tag { priv idx: u64 }
+    Slice { priv idx: u64 }
+    Tileset { priv idx: u64 }
+}
+
+/// Reusable Aseprite decoder holding a shared ZLIB `InflateScratch` and tile buffer
+/// to eliminate per-cel and per-file scratch allocations across repeated parses.
+pub struct AseDecoder {
+    pub inflate_scratch: std.compress.deflate.InflateScratch
+    pub tile_scratch: Vec<u8>
+}
+
+/// Create a reusable `AseDecoder`.
+pub fn AseDecoder.new() -> AseDecoder {
+    AseDecoder {
+        inflate_scratch: std.compress.deflate.InflateScratch.new(),
+        tile_scratch: [],
+    }
+}
+
+/// Create an empty reusable `AsepriteFile` shell for `AseDecoder.parse_into`.
+pub fn AsepriteFile.empty() -> AsepriteFile {
+    AsepriteFile {
+        header: AseHeader {
+            file_size: 0u32,
+            frames: 0u16,
+            width: 1u16,
+            height: 1u16,
+            color_depth: .Rgba32,
+            flags: 0u32,
+            speed: 100u16,
+            transparent_index: 0u8,
+            num_colors: 0u16,
+            pixel_width: 1u8,
+            pixel_height: 1u8,
+            grid_x: 0i16,
+            grid_y: 0i16,
+            grid_width: 16u16,
+            grid_height: 16u16,
+        },
+        frames: [],
+        layers: [],
+        cels: [],
+        cel_grid: [],
+        pixel_pool: [],
+        tile_pool: [],
+        tileset_pixel_pool: [],
+        palette: .None,
+        color_profile: .None,
+        external_files: [],
+        tags: [],
+        slices: [],
+        tilesets: [],
+        sprite_user_data: .None,
+    }
+}
+
+/// Clear all contents of `AsepriteFile` while preserving heap buffer capacities for reuse.
+pub fn AsepriteFile.clear(mut f: AsepriteFile) {
+    f.frames.clear()
+    f.layers.clear()
+    f.cels.clear()
+    f.cel_grid.clear()
+    f.pixel_pool.clear()
+    f.tile_pool.clear()
+    f.tileset_pixel_pool.clear()
+    f.palette = .None
+    f.color_profile = .None
+    f.external_files.clear()
+    f.tags.clear()
+    f.slices.clear()
+    f.tilesets.clear()
+    f.sprite_user_data = .None
+}
+
+// ---------------------------------------------------------------------------
+// Low-Level Chunk Field Readers
+// ---------------------------------------------------------------------------
+
+priv fn read_ase_string(data: [u8], mut pos: u64) -> str fails { AseError } {
+    if data.len() - pos < 2u64 {
+        fail .Truncated { needed: pos + 2u64, available: data.len() }
+    }
+    let slen: u64 = std.bytes.load_u16_le(data, pos).to_u64()
+    pos += 2u64
+    if slen > data.len() - pos {
+        fail .Truncated { needed: pos + slen, available: data.len() }
+    }
+    let slice: [u8] = data[pos..pos + slen]
+    pos += slen
+    let s: str = std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => fail .InvalidUtf8,
+    }
+    s
+}
+
+priv fn scale_6bit_to_8bit(v: u8) -> u8 fails { AseError } {
+    if v >= 64u8 {
+        fail .InvalidPalette
+    }
+    (v << 2u8) | (v >> 4u8)
+}
+
+priv fn inflate_zlib_exact_into(
+    zlib_data: [u8],
+    expected_len: u64,
+    mut total_decompressed: u64,
+    limits: AseLimits,
+    mut scratch: std.compress.deflate.InflateScratch,
+    mut out: Vec<u8>,
+) fails { AseError } {
+    let next_total: u64 = checked_add_u64(total_decompressed, expected_len)?
+    if next_total > limits.max_decompressed_bytes {
+        fail .LimitExceeded {
+            kind: .DecompressedBytes,
+            value: next_total,
+            limit: limits.max_decompressed_bytes,
+        }
+    }
+    let opts: std.compress.deflate.Options = std.compress.deflate.Options {
+        max_out: expected_len,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+        size_hint: expected_len,
+    }
+    let written: u64 = std.compress.deflate.inflate_zlib_with_scratch_into(
+        zlib_data, opts, mut scratch, mut out,
+    ) catch {
+        std.compress.deflate.Error.OutputTooLarge => fail .LimitExceeded {
+            kind: .DecompressedBytes,
+            value: expected_len + 1u64,
+            limit: expected_len,
+        },
+        std.compress.deflate.Error.Malformed
+        | std.compress.deflate.Error.Truncated
+        | std.compress.deflate.Error.ChecksumMismatch
+        | std.compress.deflate.Error.BlockLimit
+        | std.compress.deflate.Error.UnsupportedDictionary => fail .InvalidZlib,
+    }
+    if written != expected_len {
+        fail .InvalidZlib
+    }
+    total_decompressed = next_total
+}
+
+// ---------------------------------------------------------------------------
+// Individual Chunk Parsers
+// ---------------------------------------------------------------------------
+
+priv fn parse_old_palette_chunk(data: [u8], is_6bit: bool, limits: AseLimits) -> Palette fails { AseError } {
+    if data.len() < 2u64 {
+        fail .Truncated { needed: 2u64, available: data.len() }
+    }
+    let packet_count: u64 = std.bytes.load_u16_le(data, 0u64).to_u64()
+    let pos: u64 = 2u64
+    let pal: Palette = Palette.new()
+    let cur_idx: u32 = 0u32
+
+    let pi: u64 = 0u64
+    while pi < packet_count {
+        if data.len() - pos < 2u64 {
+            fail .Truncated { needed: pos + 2u64, available: data.len() }
+        }
+        let skip: u32 = data[pos].to_u32()
+        let count_raw: u8 = data[pos + 1u64]
+        pos += 2u64
+        let count: u32 = if count_raw == 0u8 { 256u32 } else { count_raw.to_u32() }
+
+        let next_idx: u64 = cur_idx.to_u64() + skip.to_u64()
+        let end_idx: u64 = next_idx + count.to_u64()
+        if end_idx > limits.max_palette_entries.to_u64() {
+            fail .LimitExceeded {
+                kind: .PaletteEntries,
+                value: end_idx,
+                limit: limits.max_palette_entries.to_u64(),
+            }
+        }
+        let need_bytes: u64 = count.to_u64() * 3u64
+        if need_bytes > data.len() - pos {
+            fail .Truncated { needed: pos + need_bytes, available: data.len() }
+        }
+        cur_idx = next_idx.to_u32()
+        let ci: u32 = 0u32
+        while ci < count {
+            let r_raw: u8 = data[pos]
+            let g_raw: u8 = data[pos + 1u64]
+            let b_raw: u8 = data[pos + 2u64]
+            pos += 3u64
+            let r: u8 = if is_6bit { scale_6bit_to_8bit(r_raw)? } else { r_raw }
+            let g: u8 = if is_6bit { scale_6bit_to_8bit(g_raw)? } else { g_raw }
+            let b: u8 = if is_6bit { scale_6bit_to_8bit(b_raw)? } else { b_raw }
+            pal.set_entry(cur_idx, Rgba8.new(r, g, b, 255u8), .None)
+            cur_idx += 1u32
+            ci += 1u32
+        }
+        pi += 1u64
+    }
+    pal
+}
+
+priv fn parse_palette_chunk(data: [u8], limits: AseLimits, mut pal_opt: Option<Palette>) fails { AseError } {
+    if data.len() < 20u64 {
+        fail .Truncated { needed: 20u64, available: data.len() }
+    }
+    let total_size: u32 = std.bytes.load_u32_le(data, 0u64)
+    let first_idx: u32 = std.bytes.load_u32_le(data, 4u64)
+    let last_idx: u32 = std.bytes.load_u32_le(data, 8u64)
+    // bytes 12..20 are 8 reserved bytes
+    if total_size > limits.max_palette_entries {
+        fail .LimitExceeded {
+            kind: .PaletteEntries,
+            value: total_size.to_u64(),
+            limit: limits.max_palette_entries.to_u64(),
+        }
+    }
+    if total_size == 0u32 && first_idx == 0u32 && last_idx == 0u32 && data.len() == 20u64 {
+        pal_opt = .Some(Palette.new())
+        return
+    }
+    if last_idx < first_idx {
+        fail .InvalidPalette
+    }
+    let end_exclusive: u64 = last_idx.to_u64() + 1u64
+    if end_exclusive > limits.max_palette_entries.to_u64() {
+        fail .LimitExceeded {
+            kind: .PaletteEntries,
+            value: end_exclusive,
+            limit: limits.max_palette_entries.to_u64(),
+        }
+    }
+    let cap: u64 = if total_size.to_u64() > end_exclusive {
+        total_size.to_u64()
+    } else {
+        end_exclusive
+    }
+    let pal: Palette = match std.mem.take(mut pal_opt) {
+        .Some(existing) => existing
+        .None => Palette.with_capacity(cap)
+    }
+    if cap > 0u64 {
+        pal.ensure_index((cap - 1u64).to_u32())
+    }
+    pal.total_size = if total_size > pal.total_size { total_size } else { pal.total_size }
+
+    let pos: u64 = 20u64
+    let count: u64 = end_exclusive - first_idx.to_u64()
+    let k: u64 = 0u64
+    while k < count {
+        if data.len() - pos < 6u64 {
+            fail .Truncated { needed: pos + 6u64, available: data.len() }
+        }
+        let flags: u16 = std.bytes.load_u16_le(data, pos)
+        let r: u8 = data[pos + 2u64]
+        let g: u8 = data[pos + 3u64]
+        let b: u8 = data[pos + 4u64]
+        let a: u8 = data[pos + 5u64]
+        pos += 6u64
+        let name: Option<str> = if (flags & 1u16) != 0u16 {
+            .Some(read_ase_string(data, mut pos)?)
+        } else {
+            .None
+        }
+        let idx: u32 = (first_idx.to_u64() + k).to_u32()
+        pal.set_entry(idx, Rgba8.new(r, g, b, a), move name)
+        k += 1u64
+    }
+    pal_opt = .Some(pal)
+}
+
+priv fn parse_layer_chunk(data: [u8], header: AseHeader) -> Layer fails { AseError } {
+    if data.len() < 18u64 {
+        fail .Truncated { needed: 18u64, available: data.len() }
+    }
+    let flags: u16 = std.bytes.load_u16_le(data, 0u64)
+    let type_raw: u16 = std.bytes.load_u16_le(data, 2u64)
+    let child_level: u16 = std.bytes.load_u16_le(data, 4u64)
+    // bytes 6..10: default_width, default_height (ignored per spec)
+    let blend_raw: u16 = std.bytes.load_u16_le(data, 10u64)
+    let opacity: u8 = data[12u64]
+    // bytes 13..16: 3 reserved bytes
+    let pos: u64 = 16u64
+    let name: str = read_ase_string(data, mut pos)?
+
+    let layer_type: LayerType = match type_raw {
+        0u16 => .Normal
+        1u16 => .Group
+        2u16 => {
+            if data.len() - pos < 4u64 {
+                fail .Truncated { needed: pos + 4u64, available: data.len() }
+            }
+            let ts_idx: u32 = std.bytes.load_u32_le(data, pos)
+            pos += 4u64
+            .Tilemap { tileset_index: ts_idx }
+        }
+        _ => fail .InvalidLayerType { layer_type: type_raw }
+    }
+
+    let uuid: Option<[u8; 16]> = if header.has_layer_uuids() && (data.len() - pos) >= 16u64 {
+        let u: [u8; 16] = [0u8; 16]
+        let ui: u64 = 0u64
+        while ui < 16u64 {
+            u[ui] = data[pos + ui]
+            ui += 1u64
+        }
+        .Some(u)
+    } else {
+        .None
+    }
+
+    let blend_mode: BlendMode = BlendMode.from_u16(blend_raw)?
+    Layer {
+        flags,
+        layer_type,
+        child_level,
+        blend_mode,
+        opacity,
+        name,
+        parent: .None,
+        effective_visible: (flags & LAYER_FLAG_VISIBLE) != 0u16,
+        uuid,
+        user_data: .None,
+    }
+}
+
+priv fn parse_cel_extra_chunk(data: [u8]) -> CelExtra fails { AseError } {
+    if data.len() < 36u64 {
+        fail .Truncated { needed: 36u64, available: data.len() }
+    }
+    CelExtra {
+        flags: std.bytes.load_u32_le(data, 0u64),
+        precise_x: std.bytes.load_u32_le(data, 4u64).to_i32(),
+        precise_y: std.bytes.load_u32_le(data, 8u64).to_i32(),
+        precise_width: std.bytes.load_u32_le(data, 12u64).to_i32(),
+        precise_height: std.bytes.load_u32_le(data, 16u64).to_i32(),
+    }
+}
+
+priv fn parse_color_profile_chunk(data: [u8], limits: AseLimits) -> ColorProfile fails { AseError } {
+    if data.len() < 16u64 {
+        fail .Truncated { needed: 16u64, available: data.len() }
+    }
+    let pt_raw: u16 = std.bytes.load_u16_le(data, 0u64)
+    let flags: u16 = std.bytes.load_u16_le(data, 2u64)
+    let fixed_gamma: u32 = std.bytes.load_u32_le(data, 4u64)
+    // bytes 8..16: 8 reserved bytes
+    let profile_type: ColorProfileType = ColorProfileType.from_u16(pt_raw)?
+    let icc_data: Vec<u8> = []
+    if profile_type is .Icc {
+        if data.len() < 20u64 {
+            fail .Truncated { needed: 20u64, available: data.len() }
+        }
+        let icc_len: u64 = std.bytes.load_u32_le(data, 16u64).to_u64()
+        if icc_len > limits.max_icc_bytes {
+            fail .LimitExceeded {
+                kind: .IccProfileBytes,
+                value: icc_len,
+                limit: limits.max_icc_bytes,
+            }
+        }
+        if icc_len > data.len() - 20u64 {
+            fail .Truncated { needed: 20u64 + icc_len, available: data.len() }
+        }
+        icc_data.push_bytes(data[20u64..20u64 + icc_len])
+    }
+    ColorProfile {
+        profile_type,
+        flags,
+        fixed_gamma,
+        icc_data,
+    }
+}
+
+priv fn parse_external_files_chunk(
+    data: [u8],
+    limits: AseLimits,
+    mut out: Vec<ExternalFile>,
+) fails { AseError } {
+    if data.len() < 12u64 {
+        fail .Truncated { needed: 12u64, available: data.len() }
+    }
+    let count: u64 = std.bytes.load_u32_le(data, 0u64).to_u64()
+    if out.len() + count > limits.max_external_files.to_u64() {
+        fail .LimitExceeded {
+            kind: .ExternalFiles,
+            value: out.len() + count,
+            limit: limits.max_external_files.to_u64(),
+        }
+    }
+    let pos: u64 = 12u64
+    let i: u64 = 0u64
+    while i < count {
+        if data.len() - pos < 12u64 {
+            fail .Truncated { needed: pos + 12u64, available: data.len() }
+        }
+        let id: u32 = std.bytes.load_u32_le(data, pos)
+        let entry_type: u8 = data[pos + 4u64]
+        // bytes pos+5..pos+12: 7 reserved bytes
+        pos += 12u64
+        let name: str = read_ase_string(data, mut pos)?
+        out.push(ExternalFile { id, entry_type, name })
+        i += 1u64
+    }
+}
+
+priv fn parse_tags_chunk(data: [u8], limits: AseLimits, mut out: Vec<Tag>) fails { AseError } {
+    if data.len() < 10u64 {
+        fail .Truncated { needed: 10u64, available: data.len() }
+    }
+    let num_tags: u64 = std.bytes.load_u16_le(data, 0u64).to_u64()
+    if num_tags > limits.max_tags.to_u64() {
+        fail .LimitExceeded {
+            kind: .Tags,
+            value: num_tags,
+            limit: limits.max_tags.to_u64(),
+        }
+    }
+    let pos: u64 = 10u64
+    out.clear()
+    let i: u64 = 0u64
+    while i < num_tags {
+        // from(2) + to(2) + dir(1) + repeat(2) + reserved(6) + rgb(3) + extra(1) = 17 bytes
+        if data.len() - pos < 17u64 {
+            fail .Truncated { needed: pos + 17u64, available: data.len() }
+        }
+        let from_frame: u16 = std.bytes.load_u16_le(data, pos)
+        let to_frame: u16 = std.bytes.load_u16_le(data, pos + 2u64)
+        let dir_raw: u8 = data[pos + 4u64]
+        let repeat: u16 = std.bytes.load_u16_le(data, pos + 5u64)
+        // bytes pos+7..pos+13: 6 reserved bytes
+        let cr: u8 = data[pos + 13u64]
+        let cg: u8 = data[pos + 14u64]
+        let cb: u8 = data[pos + 15u64]
+        // byte pos+16: extra zero byte
+        pos += 17u64
+        let name: str = read_ase_string(data, mut pos)?
+        let direction: LoopDirection = LoopDirection.from_u8(dir_raw)?
+        out.push(Tag {
+            from_frame,
+            to_frame,
+            direction,
+            repeat,
+            color: Rgba8.new(cr, cg, cb, 255u8),
+            name,
+            user_data: .None,
+        })
+        i += 1u64
+    }
+}
+
+priv fn parse_user_data_chunk(data: [u8]) -> UserData fails { AseError } {
+    if data.len() < 4u64 {
+        fail .Truncated { needed: 4u64, available: data.len() }
+    }
+    let flags: u32 = std.bytes.load_u32_le(data, 0u64)
+    let pos: u64 = 4u64
+    let text: Option<str> = if (flags & 1u32) != 0u32 {
+        .Some(read_ase_string(data, mut pos)?)
+    } else {
+        .None
+    }
+    let color: Option<Rgba8> = if (flags & 2u32) != 0u32 {
+        if data.len() - pos < 4u64 {
+            fail .Truncated { needed: pos + 4u64, available: data.len() }
+        }
+        let c: Rgba8 = Rgba8.new(data[pos], data[pos + 1u64], data[pos + 2u64], data[pos + 3u64])
+        pos += 4u64
+        .Some(c)
+    } else {
+        .None
+    }
+    let properties_raw: Option<Vec<u8>> = if (flags & 4u32) != 0u32 {
+        if data.len() - pos < 4u64 {
+            fail .Truncated { needed: pos + 4u64, available: data.len() }
+        }
+        let props_size: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+        if props_size < 4u64 || props_size > data.len() - pos {
+            fail .Truncated { needed: pos + props_size, available: data.len() }
+        }
+        let raw: Vec<u8> = []
+        raw.push_bytes(data[pos..pos + props_size])
+        .Some(raw)
+    } else {
+        .None
+    }
+    UserData { text, color, properties_raw }
+}
+
+priv fn parse_slice_chunk(data: [u8], limits: AseLimits) -> Slice fails { AseError } {
+    if data.len() < 12u64 {
+        fail .Truncated { needed: 12u64, available: data.len() }
+    }
+    let num_keys: u64 = std.bytes.load_u32_le(data, 0u64).to_u64()
+    if num_keys > limits.max_slice_keys.to_u64() {
+        fail .LimitExceeded {
+            kind: .SliceKeys,
+            value: num_keys,
+            limit: limits.max_slice_keys.to_u64(),
+        }
+    }
+    let flags: u32 = std.bytes.load_u32_le(data, 4u64)
+    // bytes 8..12: reserved
+    let pos: u64 = 12u64
+    let name: str = read_ase_string(data, mut pos)?
+    let keys: Vec<SliceKey> = Vec.with_capacity<SliceKey>(num_keys)
+    let has_9patch: bool = (flags & 1u32) != 0u32
+    let has_pivot: bool = (flags & 2u32) != 0u32
+
+    let i: u64 = 0u64
+    while i < num_keys {
+        if data.len() - pos < 20u64 {
+            fail .Truncated { needed: pos + 20u64, available: data.len() }
+        }
+        let from_frame: u32 = std.bytes.load_u32_le(data, pos)
+        let origin_x: i32 = std.bytes.load_u32_le(data, pos + 4u64).to_i32()
+        let origin_y: i32 = std.bytes.load_u32_le(data, pos + 8u64).to_i32()
+        let width: u32 = std.bytes.load_u32_le(data, pos + 12u64)
+        let height: u32 = std.bytes.load_u32_le(data, pos + 16u64)
+        pos += 20u64
+
+        let nine_patch: Option<Slice9> = if has_9patch {
+            if data.len() - pos < 16u64 {
+                fail .Truncated { needed: pos + 16u64, available: data.len() }
+            }
+            let s9: Slice9 = Slice9 {
+                center_x: std.bytes.load_u32_le(data, pos).to_i32(),
+                center_y: std.bytes.load_u32_le(data, pos + 4u64).to_i32(),
+                center_width: std.bytes.load_u32_le(data, pos + 8u64),
+                center_height: std.bytes.load_u32_le(data, pos + 12u64),
+            }
+            pos += 16u64
+            .Some(s9)
+        } else {
+            .None
+        }
+
+        let pivot: Option<SlicePivot> = if has_pivot {
+            if data.len() - pos < 8u64 {
+                fail .Truncated { needed: pos + 8u64, available: data.len() }
+            }
+            let pv: SlicePivot = SlicePivot {
+                x: std.bytes.load_u32_le(data, pos).to_i32(),
+                y: std.bytes.load_u32_le(data, pos + 4u64).to_i32(),
+            }
+            pos += 8u64
+            .Some(pv)
+        } else {
+            .None
+        }
+
+        keys.push(SliceKey {
+            from_frame,
+            origin_x,
+            origin_y,
+            width,
+            height,
+            nine_patch,
+            pivot,
+        })
+        i += 1u64
+    }
+    Slice { name, flags, keys, user_data: .None }
+}
+
+priv fn parse_tileset_chunk(
+    data: [u8],
+    depth: ColorDepth,
+    limits: AseLimits,
+    mut total_decompressed: u64,
+    mut scratch: std.compress.deflate.InflateScratch,
+    mut pool: Vec<u8>,
+) -> Tileset fails { AseError } {
+    // id(4) + flags(4) + num_tiles(4) + tw(2) + th(2) + base(2) + reserved(14) = 32 bytes
+    if data.len() < 32u64 {
+        fail .Truncated { needed: 32u64, available: data.len() }
+    }
+    let id: u32 = std.bytes.load_u32_le(data, 0u64)
+    let flags: u32 = std.bytes.load_u32_le(data, 4u64)
+    let num_tiles: u32 = std.bytes.load_u32_le(data, 8u64)
+    let tile_width: u16 = std.bytes.load_u16_le(data, 12u64)
+    let tile_height: u16 = std.bytes.load_u16_le(data, 14u64)
+    let base_index: i16 = std.bytes.load_u16_le(data, 16u64).to_i16()
+    // bytes 18..32: 14 reserved bytes
+    let pos: u64 = 32u64
+    let name: str = read_ase_string(data, mut pos)?
+
+    let external_file_id: Option<u32> = .None
+    let external_tileset_id: Option<u32> = .None
+    if (flags & TILESET_FLAG_EXTERNAL) != 0u32 {
+        if data.len() - pos < 8u64 {
+            fail .Truncated { needed: pos + 8u64, available: data.len() }
+        }
+        external_file_id = .Some(std.bytes.load_u32_le(data, pos))
+        external_tileset_id = .Some(std.bytes.load_u32_le(data, pos + 4u64))
+        pos += 8u64
+    }
+
+    let has_embedded_tiles: bool = (flags & TILESET_FLAG_EMBEDDED) != 0u32
+    let data_offset: u64 = pool.len()
+    let data_len: u64 = 0u64
+    if has_embedded_tiles {
+        if data.len() - pos < 4u64 {
+            fail .Truncated { needed: pos + 4u64, available: data.len() }
+        }
+        let comp_len: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+        pos += 4u64
+        if comp_len > data.len() - pos {
+            fail .Truncated { needed: pos + comp_len, available: data.len() }
+        }
+        let tile_px: u64 = checked_mul_u64(tile_width.to_u64(), tile_height.to_u64())?
+        let all_px: u64 = checked_mul_u64(num_tiles.to_u64(), tile_px)?
+        let expected: u64 = checked_mul_u64(all_px, depth.bytes_per_pixel())?
+        inflate_zlib_exact_into(
+            data[pos..pos + comp_len],
+            expected,
+            mut total_decompressed,
+            limits,
+            mut scratch,
+            mut pool,
+        )?
+        data_len = expected
+    }
+
+    Tileset {
+        id,
+        flags,
+        num_tiles,
+        tile_width,
+        tile_height,
+        base_index,
+        name,
+        external_file_id,
+        external_tileset_id,
+        has_embedded_tiles,
+        data_offset,
+        data_len,
+        user_data: .None,
+    }
+}
+
+priv fn parse_cel_into_pools(
+    chunk_data: [u8],
+    frame_idx: u16,
+    depth: ColorDepth,
+    limits: AseLimits,
+    mut total_decompressed: u64,
+    mut decoder: AseDecoder,
+    mut pixel_pool: Vec<u8>,
+    mut tile_pool: Vec<u32>,
+) -> Cel fails { AseError } {
+    let view: CelView = parse_cel_view(chunk_data, depth)?
+    match view.payload {
+        .RawImage { width, height, pixels } => {
+            let offset: u64 = pixel_pool.len()
+            let plen: u64 = pixels.len()
+            let next_total: u64 = checked_add_u64(total_decompressed, plen)?
+            if next_total > limits.max_decompressed_bytes {
+                fail .LimitExceeded {
+                    kind: .DecompressedBytes,
+                    value: next_total,
+                    limit: limits.max_decompressed_bytes,
+                }
+            }
+            pixel_pool.push_bytes(pixels)
+            total_decompressed = next_total
+            Cel {
+                frame_index: frame_idx,
+                layer_index: view.layer_index,
+                x: view.x,
+                y: view.y,
+                opacity: view.opacity,
+                z_index: view.z_index,
+                kind: .RawImage,
+                width,
+                height,
+                data_offset: offset,
+                data_len: plen,
+                linked_frame: 0u16,
+                tilemap: .None,
+                extra: .None,
+                user_data: .None,
+            }
+        }
+        .LinkedCel { frame_position } => {
+            Cel {
+                frame_index: frame_idx,
+                layer_index: view.layer_index,
+                x: view.x,
+                y: view.y,
+                opacity: view.opacity,
+                z_index: view.z_index,
+                kind: .LinkedCel,
+                width: 0u16,
+                height: 0u16,
+                data_offset: 0u64,
+                data_len: 0u64,
+                linked_frame: frame_position,
+                tilemap: .None,
+                extra: .None,
+                user_data: .None,
+            }
+        }
+        .CompressedImage { width, height, zlib_data } => {
+            let px_count: u64 = checked_mul_u64(width.to_u64(), height.to_u64())?
+            let expected: u64 = checked_mul_u64(px_count, depth.bytes_per_pixel())?
+            let offset: u64 = pixel_pool.len()
+            inflate_zlib_exact_into(
+                zlib_data,
+                expected,
+                mut total_decompressed,
+                limits,
+                mut decoder.inflate_scratch,
+                mut pixel_pool,
+            )?
+            Cel {
+                frame_index: frame_idx,
+                layer_index: view.layer_index,
+                x: view.x,
+                y: view.y,
+                opacity: view.opacity,
+                z_index: view.z_index,
+                kind: .CompressedImage,
+                width,
+                height,
+                data_offset: offset,
+                data_len: expected,
+                linked_frame: 0u16,
+                tilemap: .None,
+                extra: .None,
+                user_data: .None,
+            }
+        }
+        .CompressedTilemap { header, zlib_data } => {
+            let bytes_per_tile: u64 = match header.bits_per_tile {
+                8u16 => 1u64
+                16u16 => 2u64
+                32u16 => 4u64
+                _ => fail .InvalidTilemap { detail: header.bits_per_tile.to_u32() }
+            }
+            let tile_count: u64 = checked_mul_u64(header.width_tiles.to_u64(), header.height_tiles.to_u64())?
+            let expected_bytes: u64 = checked_mul_u64(tile_count, bytes_per_tile)?
+            decoder.tile_scratch.clear()
+            inflate_zlib_exact_into(
+                zlib_data,
+                expected_bytes,
+                mut total_decompressed,
+                limits,
+                mut decoder.inflate_scratch,
+                mut decoder.tile_scratch,
+            )?
+            let offset: u64 = tile_pool.len()
+            let raw_t: [u8] = decoder.tile_scratch.view_of()
+            let ti: u64 = 0u64
+            while ti < tile_count {
+                let word: u32 = match bytes_per_tile {
+                    1u64 => raw_t[ti].to_u32()
+                    2u64 => std.bytes.load_u16_le(raw_t, ti * 2u64).to_u32()
+                    _ => std.bytes.load_u32_le(raw_t, ti * 4u64)
+                }
+                tile_pool.push(word)
+                ti += 1u64
+            }
+            Cel {
+                frame_index: frame_idx,
+                layer_index: view.layer_index,
+                x: view.x,
+                y: view.y,
+                opacity: view.opacity,
+                z_index: view.z_index,
+                kind: .CompressedTilemap,
+                width: header.width_tiles,
+                height: header.height_tiles,
+                data_offset: offset,
+                data_len: tile_count,
+                linked_frame: 0u16,
+                tilemap: .Some(header),
+                extra: .None,
+                user_data: .None,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Post-Parse Validation (Layer Parents, Visibility, Cel Grid, LinkedCels, Indexed Palette)
+// ---------------------------------------------------------------------------
+
+priv fn compute_layer_hierarchy(mut layers: Vec<Layer>) fails { AseError } {
+    let n: u64 = layers.len()
+    let i: u64 = 0u64
+    while i < n {
+        let lvl: u16 = layers[i].child_level
+        if lvl == 0u16 {
+            layers[i].parent = .None
+            layers[i].effective_visible = (layers[i].flags & LAYER_FLAG_VISIBLE) != 0u16
+        } else {
+            if i == 0u64 {
+                fail .InvalidLayerHierarchy { layer_index: 0u32 }
+            }
+            let cand: u64 = i - 1u64
+            let found: bool = false
+            loop {
+                if layers[cand].child_level < lvl {
+                    found = true
+                    break
+                }
+                if cand == 0u64 {
+                    break
+                }
+                cand -= 1u64
+            }
+            if !found {
+                fail .InvalidLayerHierarchy { layer_index: i.to_u32() }
+            }
+            layers[i].parent = .Some(cand.to_u32())
+            let self_vis: bool = (layers[i].flags & LAYER_FLAG_VISIBLE) != 0u16
+            layers[i].effective_visible = self_vis && layers[cand].effective_visible
+        }
+        i += 1u64
+    }
+}
+
+priv fn validate_indexed_slice(pal: Palette, pixels: [u8]) fails { AseError } {
+    let plen: u64 = pal.present.len()
+    let present_view: [u8] = pal.present.view_of()
+    let n: u64 = pixels.len()
+    let i: u64 = 0u64
+    while i < n {
+        let idx: u64 = pixels[i].to_u64()
+        if idx >= plen || present_view[idx] == 0u8 {
+            fail .InvalidPaletteIndex { index: pixels[i] }
+        }
+        i += 1u64
+    }
+}
+
+priv fn validate_and_finalize(mut out: AsepriteFile) fails { AseError } {
+    compute_layer_hierarchy(mut out.layers)?
+
+    let num_frames: u64 = out.header.frames.to_u64()
+    let num_layers: u64 = out.layers.len()
+
+    // Validate tilemap layers point to existing tilesets
+    let li: u64 = 0u64
+    while li < num_layers {
+        if out.layers[li].layer_type is .Tilemap { tileset_index } {
+            if out.find_tileset_index(tileset_index) is .None {
+                fail .InvalidTilemap { detail: tileset_index }
+            }
+        }
+        li += 1u64
+    }
+
+    // Build flat cel_grid[frame * num_layers + layer] = cel index (or -1)
+    let grid_len: u64 = checked_mul_u64(num_frames, num_layers)?
+    out.cel_grid.clear()
+    let gi: u64 = 0u64
+    while gi < grid_len {
+        out.cel_grid.push(-1i32)
+        gi += 1u64
+    }
+
+    let ci: u64 = 0u64
+    let n_cels: u64 = out.cels.len()
+    while ci < n_cels {
+        let fi: u64 = out.cels[ci].frame_index.to_u64()
+        let lidx: u64 = out.cels[ci].layer_index.to_u64()
+        if fi >= num_frames || lidx >= num_layers {
+            fail .InvalidCelReference {
+                frame: out.cels[ci].frame_index,
+                layer: out.cels[ci].layer_index,
+            }
+        }
+        let slot: u64 = fi * num_layers + lidx
+        if out.cel_grid[slot] >= 0i32 {
+            fail .DuplicateCel {
+                frame: out.cels[ci].frame_index,
+                layer: out.cels[ci].layer_index,
+            }
+        }
+        out.cel_grid[slot] = ci.to_i32()
+        ci += 1u64
+    }
+
+    // Validate LinkedCels and Tilemap Cels
+    ci = 0u64
+    while ci < n_cels {
+        let kind: CelKind = out.cels[ci].kind
+        let lidx: u16 = out.cels[ci].layer_index
+        if kind is .LinkedCel {
+            let target_frame: u16 = out.cels[ci].linked_frame
+            if target_frame >= out.header.frames {
+                fail .InvalidCelReference { frame: target_frame, layer: lidx }
+            }
+            let tslot: i32 = out.cel_grid[target_frame.to_u64() * num_layers + lidx.to_u64()]
+            if tslot < 0i32 {
+                fail .InvalidCelReference { frame: target_frame, layer: lidx }
+            }
+            if out.cels[tslot.to_u64()].kind is .LinkedCel {
+                fail .InvalidCelReference { frame: target_frame, layer: lidx }
+            }
+        } else if kind is .CompressedTilemap {
+            let ltype: LayerType = out.layers[lidx.to_u64()].layer_type
+            let is_tm: bool = ltype is .Tilemap { .. }
+            if !is_tm {
+                fail .InvalidTilemap { detail: lidx.to_u32() }
+            }
+        }
+        ci += 1u64
+    }
+
+    // Validate indexed pixels against palette when color_depth == Indexed8
+    if out.header.color_depth is .Indexed8 {
+        if out.pixel_pool.len() > 0u64 || out.tileset_pixel_pool.len() > 0u64 {
+            let .Some(pal) = out.palette else {
+                fail .InvalidPalette
+            }
+            if out.pixel_pool.len() > 0u64 {
+                validate_indexed_slice(pal, out.pixel_pool.view_of())?
+            }
+            if out.tileset_pixel_pool.len() > 0u64 {
+                validate_indexed_slice(pal, out.tileset_pixel_pool.view_of())?
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level Parse Entrypoints
+// ---------------------------------------------------------------------------
+
+/// Parse an Aseprite byte slice into a reusable `AsepriteFile` using `dec`'s shared ZLIB scratch.
+pub fn AseDecoder.parse_into(
+    mut dec: AseDecoder,
+    data: [u8],
+    limits: AseLimits,
+    mut out: AsepriteFile,
+) fails { AseError } {
+    out.clear()
+    let header: AseHeader = parse_header(data)?
+    validate_header_limits(header, limits)?
+    out.header = header
+
+    let total_decompressed: u64 = 0u64
+    let ud_target: UserDataTarget = .None
+    let last_cel_idx: Option<u64> = .None
+    let has_modern_palette: bool = false
+
+    let fit: FrameIter = FrameIter.new(data, header)?
+    loop {
+        let .Some(fv) = fit.next()? else { break }
+        if fv.chunk_count > limits.max_chunks_per_frame {
+            fail .LimitExceeded {
+                kind: .ChunksPerFrame,
+                value: fv.chunk_count.to_u64(),
+                limit: limits.max_chunks_per_frame.to_u64(),
+            }
+        }
+        out.frames.push(FrameInfo {
+            duration_ms: fv.duration_ms,
+            chunk_count: fv.chunk_count,
+        })
+
+        let cit: ChunkIter = fv.chunks()
+        loop {
+            let .Some(cv) = cit.next()? else { break }
+            match cv.kind {
+                .OldPalette4 => {
+                    ud_target = .Sprite
+                    if !has_modern_palette && (out.palette is .None) {
+                        out.palette = .Some(parse_old_palette_chunk(cv.data, false, limits)?)
+                    }
+                }
+                .OldPalette11 => {
+                    ud_target = .Sprite
+                    if !has_modern_palette && (out.palette is .None) {
+                        out.palette = .Some(parse_old_palette_chunk(cv.data, true, limits)?)
+                    }
+                }
+                .Palette => {
+                    if !has_modern_palette {
+                        out.palette = .None
+                        has_modern_palette = true
+                    }
+                    parse_palette_chunk(cv.data, limits, mut out.palette)?
+                }
+                .Layer => {
+                    if out.layers.len() >= limits.max_layers.to_u64() {
+                        fail .LimitExceeded {
+                            kind: .Layers,
+                            value: out.layers.len() + 1u64,
+                            limit: limits.max_layers.to_u64(),
+                        }
+                    }
+                    let lidx: u64 = out.layers.len()
+                    let layer: Layer = parse_layer_chunk(cv.data, header)?
+                    out.layers.push(layer)
+                    ud_target = .Layer { idx: lidx }
+                }
+                .Cel => {
+                    let cidx: u64 = out.cels.len()
+                    let cel: Cel = parse_cel_into_pools(
+                        cv.data,
+                        fv.index,
+                        header.color_depth,
+                        limits,
+                        mut total_decompressed,
+                        mut dec,
+                        mut out.pixel_pool,
+                        mut out.tile_pool,
+                    )?
+                    out.cels.push(cel)
+                    last_cel_idx = .Some(cidx)
+                    ud_target = .Cel { idx: cidx }
+                }
+                .CelExtra => {
+                    let extra: CelExtra = parse_cel_extra_chunk(cv.data)?
+                    if last_cel_idx is .Some(cidx) {
+                        out.cels[cidx].extra = .Some(extra)
+                    }
+                }
+                .ColorProfile => {
+                    out.color_profile = .Some(parse_color_profile_chunk(cv.data, limits)?)
+                }
+                .ExternalFiles => {
+                    parse_external_files_chunk(cv.data, limits, mut out.external_files)?
+                }
+                .Tags => {
+                    if fv.index == 0u16 {
+                        parse_tags_chunk(cv.data, limits, mut out.tags)?
+                        ud_target = .Tag { idx: 0u64 }
+                    }
+                }
+                .Slice => {
+                    if out.slices.len() >= limits.max_slices.to_u64() {
+                        fail .LimitExceeded {
+                            kind: .Slices,
+                            value: out.slices.len() + 1u64,
+                            limit: limits.max_slices.to_u64(),
+                        }
+                    }
+                    let sidx: u64 = out.slices.len()
+                    let sl: Slice = parse_slice_chunk(cv.data, limits)?
+                    out.slices.push(sl)
+                    ud_target = .Slice { idx: sidx }
+                }
+                .Tileset => {
+                    if out.tilesets.len() >= limits.max_tilesets.to_u64() {
+                        fail .LimitExceeded {
+                            kind: .Tilesets,
+                            value: out.tilesets.len() + 1u64,
+                            limit: limits.max_tilesets.to_u64(),
+                        }
+                    }
+                    let tidx: u64 = out.tilesets.len()
+                    let ts: Tileset = parse_tileset_chunk(
+                        cv.data,
+                        header.color_depth,
+                        limits,
+                        mut total_decompressed,
+                        mut dec.inflate_scratch,
+                        mut out.tileset_pixel_pool,
+                    )?
+                    out.tilesets.push(ts)
+                    ud_target = .Tileset { idx: tidx }
+                }
+                .UserData => {
+                    let ud: UserData = parse_user_data_chunk(cv.data)?
+                    match ud_target {
+                        .None => fail .DanglingUserData
+                        .Sprite => {
+                            out.sprite_user_data = .Some(ud)
+                        }
+                        .Layer { idx } => {
+                            out.layers[idx].user_data = .Some(ud)
+                        }
+                        .Cel { idx } => {
+                            out.cels[idx].user_data = .Some(ud)
+                        }
+                        .Tag { idx } => {
+                            if idx >= out.tags.len() {
+                                fail .DanglingUserData
+                            }
+                            out.tags[idx].user_data = .Some(ud)
+                            ud_target = .Tag { idx: idx + 1u64 }
+                        }
+                        .Slice { idx } => {
+                            out.slices[idx].user_data = .Some(ud)
+                        }
+                        .Tileset { idx } => {
+                            out.tilesets[idx].user_data = .Some(ud)
+                        }
+                    }
+                }
+                .Mask | .Path | .Unknown { .. } => {
+                    // Deprecated or unrecognized chunk types skipped safely per spec.
+                }
+            }
+        }
+    }
+
+    validate_and_finalize(mut out)?
+}
+
+/// Parse an Aseprite byte slice with explicit `AseLimits` using a reusable `AseDecoder`.
+pub fn AseDecoder.parse(mut dec: AseDecoder, data: [u8], limits: AseLimits) -> AsepriteFile fails { AseError } {
+    let out: AsepriteFile = AsepriteFile.empty()
+    dec.parse_into(data, limits, mut out)?
+    out
+}
+
+/// Parse an Aseprite file from bytes using `AseLimits.default()`.
+pub fn parse(data: [u8]) -> AsepriteFile fails { AseError } {
+    parse_with_limits(data, AseLimits.default())?
+}
+
+/// Parse an Aseprite file from bytes using explicit `limits`.
+pub fn parse_with_limits(data: [u8], limits: AseLimits) -> AsepriteFile fails { AseError } {
+    let dec: AseDecoder = AseDecoder.new()
+    dec.parse(data, limits)?
+}
+
+/// Alias for `parse(data)`.
+pub fn AsepriteFile.parse(data: [u8]) -> AsepriteFile fails { AseError } {
+    parse(data)?
+}
+
+/// Alias for `parse_with_limits(data, limits)`.
+pub fn AsepriteFile.parse_with_limits(data: [u8], limits: AseLimits) -> AsepriteFile fails { AseError } {
+    parse_with_limits(data, limits)?
+}

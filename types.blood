@@ -1,0 +1,629 @@
+/// High-level Aseprite data model: RGBA colors, all 19 blend modes, layers, cels,
+/// dense O(1) color palettes, animation tags, slices (9-patch + pivot), user data,
+/// color profiles, external files, tilesets, and `AsepriteFile`.
+namespace aseprite
+
+// ---------------------------------------------------------------------------
+// Colors
+// ---------------------------------------------------------------------------
+
+/// 8-bit per channel RGBA color.
+@derive(Copy, Eq, Show)
+pub struct Rgba8 {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+/// Construct an `Rgba8` color.
+@inline(always)
+pub fn Rgba8.new(r: u8, g: u8, b: u8, a: u8) -> Rgba8 {
+    Rgba8 { r, g, b, a }
+}
+
+/// Fully transparent black `[0, 0, 0, 0]`.
+@inline(always)
+pub fn Rgba8.transparent() -> Rgba8 {
+    Rgba8 { r: 0u8, g: 0u8, b: 0u8, a: 0u8 }
+}
+
+/// Pack RGBA bytes into a little-endian `u32` (`r | (g << 8) | (b << 16) | (a << 24)`).
+@inline(always)
+pub fn Rgba8.to_u32_le(c: Rgba8) -> u32 {
+    c.r.to_u32()
+        | (c.g.to_u32() << 8u32)
+        | (c.b.to_u32() << 16u32)
+        | (c.a.to_u32() << 24u32)
+}
+
+/// Unpack a little-endian `u32` into `Rgba8`.
+@inline(always)
+pub fn Rgba8.from_u32_le(v: u32) -> Rgba8 {
+    Rgba8 {
+        r: (v & 0xFFu32).to_u8(),
+        g: ((v >> 8u32) & 0xFFu32).to_u8(),
+        b: ((v >> 16u32) & 0xFFu32).to_u8(),
+        a: ((v >> 24u32) & 0xFFu32).to_u8(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blend Modes (all 19 Aseprite modes 0..=18)
+// ---------------------------------------------------------------------------
+
+/// All 19 layer blend modes supported by the Aseprite file format specification (`0..=18`).
+@derive(Copy, Eq, Show)
+pub enum BlendMode {
+    Normal
+    Multiply
+    Screen
+    Overlay
+    Darken
+    Lighten
+    ColorDodge
+    ColorBurn
+    HardLight
+    SoftLight
+    Difference
+    Exclusion
+    Hue
+    Saturation
+    Color
+    Luminosity
+    Addition
+    Subtract
+    Divide
+}
+
+/// Parse a raw Aseprite layer blend mode id (`0..=18`).
+pub fn BlendMode.from_u16(raw: u16) -> BlendMode fails { AseError } {
+    match raw {
+        0u16 => .Normal
+        1u16 => .Multiply
+        2u16 => .Screen
+        3u16 => .Overlay
+        4u16 => .Darken
+        5u16 => .Lighten
+        6u16 => .ColorDodge
+        7u16 => .ColorBurn
+        8u16 => .HardLight
+        9u16 => .SoftLight
+        10u16 => .Difference
+        11u16 => .Exclusion
+        12u16 => .Hue
+        13u16 => .Saturation
+        14u16 => .Color
+        15u16 => .Luminosity
+        16u16 => .Addition
+        17u16 => .Subtract
+        18u16 => .Divide
+        _ => fail .InvalidBlendMode { blend_mode: raw }
+    }
+}
+
+/// Convert a `BlendMode` back to its wire id (`0..=18`).
+pub fn BlendMode.to_u16(m: BlendMode) -> u16 {
+    match m {
+        .Normal => 0u16
+        .Multiply => 1u16
+        .Screen => 2u16
+        .Overlay => 3u16
+        .Darken => 4u16
+        .Lighten => 5u16
+        .ColorDodge => 6u16
+        .ColorBurn => 7u16
+        .HardLight => 8u16
+        .SoftLight => 9u16
+        .Difference => 10u16
+        .Exclusion => 11u16
+        .Hue => 12u16
+        .Saturation => 13u16
+        .Color => 14u16
+        .Luminosity => 15u16
+        .Addition => 16u16
+        .Subtract => 17u16
+        .Divide => 18u16
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layer Flags, Types, and Records
+// ---------------------------------------------------------------------------
+
+pub const LAYER_FLAG_VISIBLE: u16 = 0x0001u16
+pub const LAYER_FLAG_EDITABLE: u16 = 0x0002u16
+pub const LAYER_FLAG_LOCK_MOVEMENT: u16 = 0x0004u16
+pub const LAYER_FLAG_BACKGROUND: u16 = 0x0008u16
+pub const LAYER_FLAG_PREFER_LINKED_CELS: u16 = 0x0010u16
+pub const LAYER_FLAG_COLLAPSED: u16 = 0x0020u16
+pub const LAYER_FLAG_REFERENCE: u16 = 0x0040u16
+
+/// Layer kind in a `Layer (0x2004)` chunk.
+@derive(Copy, Eq, Show)
+pub enum LayerType {
+    /// Regular image layer (`0`).
+    Normal
+    /// Group/folder layer (`1`).
+    Group
+    /// Tilemap layer referencing a tileset by index (`2`).
+    Tilemap { pub tileset_index: u32 }
+}
+
+/// User-attached metadata from a `UserData (0x2020)` chunk.
+pub struct UserData {
+    pub text: Option<str>
+    pub color: Option<Rgba8>
+    /// Raw Aseprite 1.3 properties map bytes when `flags & 4 != 0`.
+    pub properties_raw: Option<Vec<u8>>
+}
+
+/// Parsed layer metadata from a `Layer (0x2004)` chunk.
+pub struct Layer {
+    pub flags: u16
+    pub layer_type: LayerType
+    pub child_level: u16
+    pub blend_mode: BlendMode
+    pub opacity: u8
+    pub name: str
+    /// Parent layer index if `child_level > 0`.
+    pub parent: Option<u32>
+    /// Effective visibility accounting for this layer and all parent groups.
+    pub effective_visible: bool
+    /// Optional 16-byte layer UUID when header flag bit 2 is set.
+    pub uuid: Option<[u8; 16]>
+    pub user_data: Option<UserData>
+}
+
+pub fn Layer.is_visible_self(l: Layer) -> bool {
+    (l.flags & LAYER_FLAG_VISIBLE) != 0u16
+}
+
+pub fn Layer.is_editable(l: Layer) -> bool {
+    (l.flags & LAYER_FLAG_EDITABLE) != 0u16
+}
+
+pub fn Layer.is_movement_locked(l: Layer) -> bool {
+    (l.flags & LAYER_FLAG_LOCK_MOVEMENT) != 0u16
+}
+
+pub fn Layer.is_background(l: Layer) -> bool {
+    (l.flags & LAYER_FLAG_BACKGROUND) != 0u16
+}
+
+pub fn Layer.prefers_linked_cels(l: Layer) -> bool {
+    (l.flags & LAYER_FLAG_PREFER_LINKED_CELS) != 0u16
+}
+
+pub fn Layer.is_collapsed(l: Layer) -> bool {
+    (l.flags & LAYER_FLAG_COLLAPSED) != 0u16
+}
+
+pub fn Layer.is_reference(l: Layer) -> bool {
+    (l.flags & LAYER_FLAG_REFERENCE) != 0u16
+}
+
+// ---------------------------------------------------------------------------
+// Palette (Dense O(1) Storage)
+// ---------------------------------------------------------------------------
+
+/// A single entry in a color palette.
+pub struct PaletteEntry {
+    pub index: u32
+    pub color: Rgba8
+    pub name: Option<str>
+}
+
+/// Dense O(1) color palette populated from `Palette (0x2019)` or legacy `OldPalette` chunks.
+pub struct Palette {
+    pub total_size: u32
+    pub colors: Vec<Rgba8>
+    /// `1u8` if entry `i` is explicitly populated, `0u8` otherwise.
+    pub present: Vec<u8>
+    pub names: Vec<Option<str>>
+    pub populated_count: u32
+}
+
+/// Construct an empty palette.
+pub fn Palette.new() -> Palette {
+    Palette {
+        total_size: 0u32,
+        colors: [],
+        present: [],
+        names: [],
+        populated_count: 0u32,
+    }
+}
+
+/// Construct a dense palette pre-sized for `cap` entries.
+pub fn Palette.with_capacity(cap: u64) -> Palette {
+    Palette {
+        total_size: cap.to_u32(),
+        colors: Vec.filled<Rgba8>(cap, Rgba8.transparent()),
+        present: Vec.filled<u8>(cap, 0u8),
+        names: Vec.filled<Option<str>>(cap, .None),
+        populated_count: 0u32,
+    }
+}
+
+/// Ensure the palette arrays cover index `idx` (inclusive).
+pub fn Palette.ensure_index(mut pal: Palette, idx: u32) {
+    let need: u64 = idx.to_u64() + 1u64
+    while pal.colors.len() < need {
+        pal.colors.push(Rgba8.transparent())
+        pal.present.push(0u8)
+        pal.names.push(.None)
+    }
+    if need.to_u32() > pal.total_size {
+        pal.total_size = need.to_u32()
+    }
+}
+
+/// Insert or overwrite color entry `idx`.
+pub fn Palette.set_entry(mut pal: Palette, idx: u32, color: Rgba8, move name: Option<str>) {
+    pal.ensure_index(idx)
+    let i: u64 = idx.to_u64()
+    if pal.present[i] == 0u8 {
+        pal.present[i] = 1u8
+        pal.populated_count += 1u32
+    }
+    pal.colors[i] = color
+    pal.names[i] = name
+}
+
+/// Number of populated colors in this palette.
+pub fn Palette.num_colors(pal: Palette) -> u32 {
+    pal.populated_count
+}
+
+/// O(1) lookup of RGBA color at `index`.
+@inline(always)
+pub fn Palette.color(pal: Palette, index: u32) -> Option<Rgba8> {
+    let i: u64 = index.to_u64()
+    if i < pal.present.len() && pal.present[i] != 0u8 {
+        .Some(pal.colors[i])
+    } else {
+        .None
+    }
+}
+
+/// Lookup entry name at `index`.
+pub fn Palette.name_at(pal: Palette, index: u32) -> Option<str> {
+    let i: u64 = index.to_u64()
+    if i < pal.names.len() && pal.present[i] != 0u8 {
+        if pal.names[i] is .Some(s) {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Cels, CelExtra, Tilemaps
+// ---------------------------------------------------------------------------
+
+/// Decoded kind of a `Cel (0x2005)` chunk.
+@derive(Copy, Eq, Show)
+pub enum CelKind {
+    RawImage
+    LinkedCel
+    CompressedImage
+    CompressedTilemap
+}
+
+/// Extra precision bounds attached via `CelExtra (0x2006)`.
+@derive(Copy, Eq, Show)
+pub struct CelExtra {
+    pub flags: u32
+    pub precise_x: i32
+    pub precise_y: i32
+    pub precise_width: i32
+    pub precise_height: i32
+}
+
+/// Parsed cel stored inside `AsepriteFile`.
+/// Pixel payloads for `RawImage` and `CompressedImage` live contiguously in
+/// `file.pixel_pool[data_offset..data_offset + data_len]`, and decoded tile words for
+/// `CompressedTilemap` live in `file.tile_pool[data_offset..data_offset + data_len]`.
+pub struct Cel {
+    pub frame_index: u16
+    pub layer_index: u16
+    pub x: i16
+    pub y: i16
+    pub opacity: u8
+    pub z_index: i16
+    pub kind: CelKind
+    pub width: u16
+    pub height: u16
+    /// Byte offset into `file.pixel_pool` (for images) or element offset into `file.tile_pool` (for tilemaps).
+    pub data_offset: u64
+    /// Byte length in `file.pixel_pool` (for images) or tile count in `file.tile_pool` (for tilemaps).
+    pub data_len: u64
+    /// Target frame index when `kind == .LinkedCel`.
+    pub linked_frame: u16
+    /// Tilemap metadata when `kind == .CompressedTilemap`.
+    pub tilemap: Option<TilemapHeader>
+    pub extra: Option<CelExtra>
+    pub user_data: Option<UserData>
+}
+
+// ---------------------------------------------------------------------------
+// Tags, Slices, ColorProfile, ExternalFiles, Tilesets
+// ---------------------------------------------------------------------------
+
+/// Animation loop direction in a `Tags (0x2018)` chunk.
+@derive(Copy, Eq, Show)
+pub enum LoopDirection {
+    Forward
+    Reverse
+    PingPong
+    PingPongReverse
+}
+
+pub fn LoopDirection.from_u8(raw: u8) -> LoopDirection fails { AseError } {
+    match raw {
+        0u8 => .Forward
+        1u8 => .Reverse
+        2u8 => .PingPong
+        3u8 => .PingPongReverse
+        _ => fail .InvalidLoopDirection { direction: raw }
+    }
+}
+
+pub fn LoopDirection.to_u8(d: LoopDirection) -> u8 {
+    match d {
+        .Forward => 0u8
+        .Reverse => 1u8
+        .PingPong => 2u8
+        .PingPongReverse => 3u8
+    }
+}
+
+/// Animation frame range tag from a `Tags (0x2018)` chunk.
+pub struct Tag {
+    pub from_frame: u16
+    pub to_frame: u16
+    pub direction: LoopDirection
+    /// Repeat count (`0` means infinite loop).
+    pub repeat: u16
+    pub color: Rgba8
+    pub name: str
+    pub user_data: Option<UserData>
+}
+
+/// 9-patch center rectangle inside a `SliceKey`.
+@derive(Copy, Eq, Show)
+pub struct Slice9 {
+    pub center_x: i32
+    pub center_y: i32
+    pub center_width: u32
+    pub center_height: u32
+}
+
+/// Pivot point relative to the slice origin inside a `SliceKey`.
+@derive(Copy, Eq, Show)
+pub struct SlicePivot {
+    pub x: i32
+    pub y: i32
+}
+
+/// One animated keyframe of a `Slice (0x2022)` region.
+@derive(Copy, Eq, Show)
+pub struct SliceKey {
+    pub from_frame: u32
+    pub origin_x: i32
+    pub origin_y: i32
+    pub width: u32
+    pub height: u32
+    pub nine_patch: Option<Slice9>
+    pub pivot: Option<SlicePivot>
+}
+
+/// Named sprite slice region from a `Slice (0x2022)` chunk.
+pub struct Slice {
+    pub name: str
+    pub flags: u32
+    pub keys: Vec<SliceKey>
+    pub user_data: Option<UserData>
+}
+
+/// Color profile type in a `ColorProfile (0x2007)` chunk.
+@derive(Copy, Eq, Show)
+pub enum ColorProfileType {
+    None
+    Srgb
+    Icc
+}
+
+pub fn ColorProfileType.from_u16(raw: u16) -> ColorProfileType fails { AseError } {
+    match raw {
+        0u16 => .None
+        1u16 => .Srgb
+        2u16 => .Icc
+        _ => fail .InvalidColorProfile { profile_type: raw }
+    }
+}
+
+pub fn ColorProfileType.to_u16(p: ColorProfileType) -> u16 {
+    match p {
+        .None => 0u16
+        .Srgb => 1u16
+        .Icc => 2u16
+    }
+}
+
+/// Color profile metadata from a `ColorProfile (0x2007)` chunk.
+pub struct ColorProfile {
+    pub profile_type: ColorProfileType
+    pub flags: u16
+    /// 16.16 fixed-point gamma when `flags & 1 != 0`.
+    pub fixed_gamma: u32
+    /// Embedded ICC profile bytes when `profile_type == .Icc`.
+    pub icc_data: Vec<u8>
+}
+
+/// External file entry from an `ExternalFiles (0x2008)` chunk.
+pub struct ExternalFile {
+    pub id: u32
+    pub entry_type: u8
+    pub name: str
+}
+
+pub const TILESET_FLAG_EXTERNAL: u32 = 1u32
+pub const TILESET_FLAG_EMBEDDED: u32 = 2u32
+pub const TILESET_FLAG_EMPTY_IS_ZERO: u32 = 4u32
+
+/// Tileset definition from a `Tileset (0x2023)` chunk.
+pub struct Tileset {
+    pub id: u32
+    pub flags: u32
+    pub num_tiles: u32
+    pub tile_width: u16
+    pub tile_height: u16
+    pub base_index: i16
+    pub name: str
+    pub external_file_id: Option<u32>
+    pub external_tileset_id: Option<u32>
+    pub has_embedded_tiles: bool
+    /// Byte offset into `file.tileset_pixel_pool`.
+    pub data_offset: u64
+    /// Byte length in `file.tileset_pixel_pool`.
+    pub data_len: u64
+    pub user_data: Option<UserData>
+}
+
+/// Per-frame timing metadata.
+@derive(Copy, Eq, Show)
+pub struct FrameInfo {
+    pub duration_ms: u16
+    pub chunk_count: u32
+}
+
+/// Fully parsed and validated Aseprite sprite document.
+pub struct AsepriteFile {
+    pub header: AseHeader
+    pub frames: Vec<FrameInfo>
+    pub layers: Vec<Layer>
+    pub cels: Vec<Cel>
+    /// Flat `[frame * num_layers + layer]` lookup table storing the index into `cels` or `-1i32` if empty.
+    pub cel_grid: Vec<i32>
+    /// Contiguous decompressed/raw pixel bytes for all image cels.
+    pub pixel_pool: Vec<u8>
+    /// Contiguous decoded 32-bit tile entries for all tilemap cels.
+    pub tile_pool: Vec<u32>
+    /// Contiguous decompressed pixel bytes for all embedded tilesets.
+    pub tileset_pixel_pool: Vec<u8>
+    pub palette: Option<Palette>
+    pub color_profile: Option<ColorProfile>
+    pub external_files: Vec<ExternalFile>
+    pub tags: Vec<Tag>
+    pub slices: Vec<Slice>
+    pub tilesets: Vec<Tileset>
+    pub sprite_user_data: Option<UserData>
+}
+
+/// Width of the sprite canvas in pixels.
+pub fn AsepriteFile.width(f: AsepriteFile) -> u16 { f.header.width }
+
+/// Height of the sprite canvas in pixels.
+pub fn AsepriteFile.height(f: AsepriteFile) -> u16 { f.header.height }
+
+/// Number of animation frames.
+pub fn AsepriteFile.num_frames(f: AsepriteFile) -> u16 { f.header.frames }
+
+/// Number of layers.
+pub fn AsepriteFile.num_layers(f: AsepriteFile) -> u32 { f.layers.len().to_u32() }
+
+/// Duration of `frame_idx` in milliseconds.
+pub fn AsepriteFile.frame_duration_ms(f: AsepriteFile, frame_idx: u16) -> u16 fails { AseError } {
+    if frame_idx >= f.header.frames {
+        fail .FrameOutOfBounds { frame: frame_idx, total: f.header.frames }
+    }
+    f.frames[frame_idx.to_u64()].duration_ms
+}
+
+/// O(1) lookup of the cel index in `f.cels` for `(frame_idx, layer_idx)`.
+@inline(always)
+pub fn AsepriteFile.cel_index(f: AsepriteFile, frame_idx: u16, layer_idx: u16) -> Option<u64> {
+    let nf: u64 = f.header.frames.to_u64()
+    let nl: u64 = f.layers.len()
+    let fi: u64 = frame_idx.to_u64()
+    let li: u64 = layer_idx.to_u64()
+    if fi >= nf || li >= nl {
+        return .None
+    }
+    let slot: i32 = f.cel_grid[fi * nl + li]
+    if slot < 0i32 {
+        .None
+    } else {
+        .Some(slot.to_u64())
+    }
+}
+
+/// Borrow raw/decompressed pixel bytes of cel `cel_idx` from `f.pixel_pool`.
+@inline(always)
+pub fn AsepriteFile.cel_pixels(f: AsepriteFile, cel_idx: u64) -> [u8] {
+    let start: u64 = f.cels[cel_idx].data_offset
+    let end: u64 = start + f.cels[cel_idx].data_len
+    f.pixel_pool.view_of()[start..end]
+}
+
+/// Borrow decoded tile entries of tilemap cel `cel_idx` from `f.tile_pool`.
+@inline(always)
+pub fn AsepriteFile.cel_tiles(f: AsepriteFile, cel_idx: u64) -> [u32] {
+    let start: u64 = f.cels[cel_idx].data_offset
+    let end: u64 = start + f.cels[cel_idx].data_len
+    f.tile_pool.view_of()[start..end]
+}
+
+/// Lookup tileset index in `f.tilesets` by tileset `id`.
+pub fn AsepriteFile.find_tileset_index(f: AsepriteFile, tileset_id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = f.tilesets.len()
+    while i < n {
+        if f.tilesets[i].id == tileset_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Find first layer index with exact UTF-8 name `name`.
+pub fn AsepriteFile.find_layer_by_name(f: AsepriteFile, name: str) -> Option<u32> {
+    let i: u64 = 0u64
+    let n: u64 = f.layers.len()
+    while i < n {
+        if f.layers[i].name == name {
+            return .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Find first tag index with exact UTF-8 name `name`.
+pub fn AsepriteFile.find_tag_by_name(f: AsepriteFile, name: str) -> Option<u32> {
+    let i: u64 = 0u64
+    let n: u64 = f.tags.len()
+    while i < n {
+        if f.tags[i].name == name {
+            return .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Find first slice index with exact UTF-8 name `name`.
+pub fn AsepriteFile.find_slice_by_name(f: AsepriteFile, name: str) -> Option<u32> {
+    let i: u64 = 0u64
+    let n: u64 = f.slices.len()
+    while i < n {
+        if f.slices[i].name == name {
+            return .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    .None
+}

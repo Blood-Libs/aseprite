@@ -1,0 +1,876 @@
+/// Canonical Aseprite (`.ase` / `.aseprite`) binary encoder emitting files 100% readable by
+/// Aseprite and the upstream Rust `asefile 0.3.8` crate.
+///
+/// Supports 128-byte header, frames, `Palette (0x2019)`, `Layer (0x2004)`, `Cel (0x2005)`
+/// (`RawImage`, `LinkedCel`, `CompressedImage` via RFC 1950 ZLIB, `CompressedTilemap`),
+/// `CelExtra (0x2006)`, `ColorProfile (0x2007)`, `ExternalFiles (0x2008)`, `Tags (0x2018)`,
+/// `Slice (0x2022)`, `Tileset (0x2023)`, and `UserData (0x2020)`.
+namespace aseprite
+
+/// Specification for one cel to be emitted by `AsepriteWriter`.
+priv struct WriterCel {
+    priv frame_index: u16
+    priv layer_index: u16
+    priv x: i16
+    priv y: i16
+    priv opacity: u8
+    priv z_index: i16
+    priv kind: CelKind
+    priv width: u16
+    priv height: u16
+    priv raw_bytes: Vec<u8>
+    priv linked_frame: u16
+    priv tilemap: Option<TilemapHeader>
+    priv extra: Option<CelExtra>
+    priv user_data: Option<UserData>
+    priv compression_level: u8
+}
+
+/// Specification for an embedded tileset in `AsepriteWriter`.
+priv struct WriterTileset {
+    priv id: u32
+    priv flags: u32
+    priv num_tiles: u32
+    priv tile_width: u16
+    priv tile_height: u16
+    priv base_index: i16
+    priv name: str
+    priv raw_pixels: Vec<u8>
+    priv compression_level: u8
+}
+
+/// Canonical `.aseprite` file builder and binary serializer.
+pub struct AsepriteWriter {
+    pub width: u16
+    pub height: u16
+    pub color_depth: ColorDepth
+    pub flags: u32
+    pub speed: u16
+    pub transparent_index: u8
+    pub pixel_width: u8
+    pub pixel_height: u8
+    pub grid_x: i16
+    pub grid_y: i16
+    pub grid_width: u16
+    pub grid_height: u16
+    pub frame_durations: Vec<u16>
+    pub layers: Vec<Layer>
+    priv cels: Vec<WriterCel>
+    pub palette: Option<Palette>
+    pub color_profile: Option<ColorProfile>
+    pub external_files: Vec<ExternalFile>
+    pub tags: Vec<Tag>
+    pub slices: Vec<Slice>
+    priv tilesets: Vec<WriterTileset>
+    pub sprite_user_data: Option<UserData>
+}
+
+/// Create a new `AsepriteWriter` for a `width × height` sprite with `color_depth`.
+pub fn AsepriteWriter.new(width: u16, height: u16, color_depth: ColorDepth) -> AsepriteWriter fails { AseError } {
+    if width == 0u16 || height == 0u16 {
+        fail .InvalidDimensions { width, height }
+    }
+    AsepriteWriter {
+        width,
+        height,
+        color_depth,
+        flags: HEADER_FLAG_LAYER_OPACITY_VALID,
+        speed: 100u16,
+        transparent_index: 0u8,
+        pixel_width: 1u8,
+        pixel_height: 1u8,
+        grid_x: 0i16,
+        grid_y: 0i16,
+        grid_width: 16u16,
+        grid_height: 16u16,
+        frame_durations: [],
+        layers: [],
+        cels: [],
+        palette: .None,
+        color_profile: .None,
+        external_files: [],
+        tags: [],
+        slices: [],
+        tilesets: [],
+        sprite_user_data: .None,
+    }
+}
+
+/// Set the transparent palette index (for `Indexed8` sprites).
+pub fn AsepriteWriter.set_transparent_index(mut w: AsepriteWriter, index: u8) {
+    w.transparent_index = index
+}
+
+/// Set the sprite grid parameters in the 128-byte header.
+pub fn AsepriteWriter.set_grid(mut w: AsepriteWriter, x: i16, y: i16, gw: u16, gh: u16) {
+    w.grid_x = x
+    w.grid_y = y
+    w.grid_width = gw
+    w.grid_height = gh
+}
+
+/// Set the pixel aspect ratio (`(1, 1)` is default; required by `asefile 0.3.8`).
+pub fn AsepriteWriter.set_pixel_ratio(mut w: AsepriteWriter, pw: u8, ph: u8) {
+    w.pixel_width = pw
+    w.pixel_height = ph
+}
+
+/// Set the modern `Palette (0x2019)` from a slice of `Rgba8` entries (`0..colors.len()`).
+pub fn AsepriteWriter.set_palette(mut w: AsepriteWriter, colors: [Rgba8]) {
+    let n: u64 = colors.len()
+    let pal: Palette = Palette.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        pal.set_entry(i.to_u32(), colors[i], .None)
+        i += 1u64
+    }
+    w.palette = .Some(pal)
+}
+
+/// Set a palette entry (creating the palette if not yet set), with an optional color name.
+pub fn AsepriteWriter.set_palette_entry(
+    mut w: AsepriteWriter,
+    index: u32,
+    color: Rgba8,
+    move name: Option<str>,
+) {
+    let pal: Palette = match std.mem.take(mut w.palette) {
+        .Some(p) => p
+        .None => Palette.new()
+    }
+    pal.set_entry(index, color, move name)
+    w.palette = .Some(pal)
+}
+
+/// Set a `ColorProfile (0x2007)` chunk (e.g., `.Srgb` or `.Icc`).
+pub fn AsepriteWriter.set_color_profile(mut w: AsepriteWriter, move profile: ColorProfile) {
+    w.color_profile = .Some(profile)
+}
+
+/// Attach sprite-level `UserData (0x2020)`.
+pub fn AsepriteWriter.set_sprite_user_data(mut w: AsepriteWriter, move ud: UserData) {
+    w.sprite_user_data = .Some(ud)
+}
+
+/// Add an `ExternalFiles (0x2008)` entry.
+pub fn AsepriteWriter.add_external_file(mut w: AsepriteWriter, id: u32, entry_type: u8, name: str) {
+    w.external_files.push(ExternalFile { id, entry_type, name: name.clone() })
+}
+
+/// Append a new animation frame with duration `duration_ms` and return its frame index.
+pub fn AsepriteWriter.add_frame(mut w: AsepriteWriter, duration_ms: u16) -> u16 {
+    let idx: u16 = w.frame_durations.len().to_u16()
+    w.frame_durations.push(duration_ms)
+    idx
+}
+
+/// Append a normal image layer and return its layer index.
+pub fn AsepriteWriter.add_layer(
+    mut w: AsepriteWriter,
+    name: str,
+    flags: u16,
+    blend_mode: BlendMode,
+    opacity: u8,
+) -> u16 {
+    w.add_layer_ex(name, flags, .Normal, 0u16, blend_mode, opacity, .None)
+}
+
+/// Append a full layer (Normal, Group, or Tilemap) with hierarchy level and optional `UserData`.
+pub fn AsepriteWriter.add_layer_ex(
+    mut w: AsepriteWriter,
+    name: str,
+    flags: u16,
+    layer_type: LayerType,
+    child_level: u16,
+    blend_mode: BlendMode,
+    opacity: u8,
+    move user_data: Option<UserData>,
+) -> u16 {
+    let idx: u16 = w.layers.len().to_u16()
+    w.layers.push(Layer {
+        flags,
+        layer_type,
+        child_level,
+        blend_mode,
+        opacity,
+        name: name.clone(),
+        parent: .None,
+        effective_visible: (flags & LAYER_FLAG_VISIBLE) != 0u16,
+        uuid: .None,
+        user_data,
+    })
+    idx
+}
+
+/// Add a `RawImage (0)` cel to `(frame_index, layer_index)`.
+pub fn AsepriteWriter.add_cel_raw(
+    mut w: AsepriteWriter,
+    frame_index: u16,
+    layer_index: u16,
+    x: i16,
+    y: i16,
+    opacity: u8,
+    width: u16,
+    height: u16,
+    pixels: [u8],
+) -> u64 fails { AseError } {
+    let expected: u64 = checked_mul_u64(
+        checked_mul_u64(width.to_u64(), height.to_u64())?,
+        w.color_depth.bytes_per_pixel(),
+    )?
+    if pixels.len() != expected {
+        fail .InvalidWriterInput
+    }
+    let copy: Vec<u8> = Vec.with_capacity<u8>(expected)
+    copy.push_bytes(pixels)
+    let cidx: u64 = w.cels.len()
+    w.cels.push(WriterCel {
+        frame_index,
+        layer_index,
+        x,
+        y,
+        opacity,
+        z_index: 0i16,
+        kind: .RawImage,
+        width,
+        height,
+        raw_bytes: copy,
+        linked_frame: 0u16,
+        tilemap: .None,
+        extra: .None,
+        user_data: .None,
+        compression_level: 6u8,
+    })
+    cidx
+}
+
+/// Add a `CompressedImage (2)` cel (ZLIB-compressed via `std.compress.deflate`) to `(frame_index, layer_index)`.
+pub fn AsepriteWriter.add_cel_compressed(
+    mut w: AsepriteWriter,
+    frame_index: u16,
+    layer_index: u16,
+    x: i16,
+    y: i16,
+    opacity: u8,
+    width: u16,
+    height: u16,
+    pixels: [u8],
+) -> u64 fails { AseError } {
+    let expected: u64 = checked_mul_u64(
+        checked_mul_u64(width.to_u64(), height.to_u64())?,
+        w.color_depth.bytes_per_pixel(),
+    )?
+    if pixels.len() != expected {
+        fail .InvalidWriterInput
+    }
+    let copy: Vec<u8> = Vec.with_capacity<u8>(expected)
+    copy.push_bytes(pixels)
+    let cidx: u64 = w.cels.len()
+    w.cels.push(WriterCel {
+        frame_index,
+        layer_index,
+        x,
+        y,
+        opacity,
+        z_index: 0i16,
+        kind: .CompressedImage,
+        width,
+        height,
+        raw_bytes: copy,
+        linked_frame: 0u16,
+        tilemap: .None,
+        extra: .None,
+        user_data: .None,
+        compression_level: 6u8,
+    })
+    cidx
+}
+
+/// Add a `LinkedCel (1)` at `(frame_index, layer_index)` pointing to `linked_frame`.
+pub fn AsepriteWriter.add_cel_linked(
+    mut w: AsepriteWriter,
+    frame_index: u16,
+    layer_index: u16,
+    x: i16,
+    y: i16,
+    opacity: u8,
+    linked_frame: u16,
+) -> u64 {
+    let cidx: u64 = w.cels.len()
+    w.cels.push(WriterCel {
+        frame_index,
+        layer_index,
+        x,
+        y,
+        opacity,
+        z_index: 0i16,
+        kind: .LinkedCel,
+        width: 0u16,
+        height: 0u16,
+        raw_bytes: [],
+        linked_frame,
+        tilemap: .None,
+        extra: .None,
+        user_data: .None,
+        compression_level: 6u8,
+    })
+    cidx
+}
+
+/// Add a `CompressedTilemap (3)` cel (32-bit tiles, ZLIB-compressed) to `(frame_index, layer_index)`.
+pub fn AsepriteWriter.add_cel_tilemap(
+    mut w: AsepriteWriter,
+    frame_index: u16,
+    layer_index: u16,
+    x: i16,
+    y: i16,
+    opacity: u8,
+    width_tiles: u16,
+    height_tiles: u16,
+    tiles: [u32],
+) -> u64 fails { AseError } {
+    let expected: u64 = checked_mul_u64(width_tiles.to_u64(), height_tiles.to_u64())?
+    if tiles.len() != expected {
+        fail .InvalidWriterInput
+    }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(expected * 4u64)
+    let i: u64 = 0u64
+    while i < expected {
+        raw.push_u32_le(tiles[i])
+        i += 1u64
+    }
+    let tm: TilemapHeader = TilemapHeader {
+        width_tiles,
+        height_tiles,
+        bits_per_tile: 32u16,
+        bitmask_tile_id: 0x1FFF_FFFFu32,
+        bitmask_x_flip: 0x2000_0000u32,
+        bitmask_y_flip: 0x4000_0000u32,
+        bitmask_diag_flip: 0x8000_0000u32,
+    }
+    let cidx: u64 = w.cels.len()
+    w.cels.push(WriterCel {
+        frame_index,
+        layer_index,
+        x,
+        y,
+        opacity,
+        z_index: 0i16,
+        kind: .CompressedTilemap,
+        width: width_tiles,
+        height: height_tiles,
+        raw_bytes: std.bytes.Bytes.into_vec(move raw),
+        linked_frame: 0u16,
+        tilemap: .Some(tm),
+        extra: .None,
+        user_data: .None,
+        compression_level: 6u8,
+    })
+    cidx
+}
+
+/// Attach `CelExtra (0x2006)` to a previously added cel by its returned index.
+pub fn AsepriteWriter.set_cel_extra(mut w: AsepriteWriter, cel_index: u64, extra: CelExtra) fails { AseError } {
+    if cel_index >= w.cels.len() {
+        fail .InvalidWriterInput
+    }
+    w.cels[cel_index].extra = .Some(extra)
+}
+
+/// Attach `UserData (0x2020)` to a previously added cel by its returned index.
+pub fn AsepriteWriter.set_cel_user_data(mut w: AsepriteWriter, cel_index: u64, move ud: UserData) fails { AseError } {
+    if cel_index >= w.cels.len() {
+        fail .InvalidWriterInput
+    }
+    w.cels[cel_index].user_data = .Some(ud)
+}
+
+/// Add an animation `Tag` (emitted in frame 0's `Tags (0x2018)` chunk).
+pub fn AsepriteWriter.add_tag(
+    mut w: AsepriteWriter,
+    name: str,
+    from_frame: u16,
+    to_frame: u16,
+    direction: LoopDirection,
+    repeat: u16,
+    color: Rgba8,
+    move user_data: Option<UserData>,
+) {
+    w.tags.push(Tag {
+        from_frame,
+        to_frame,
+        direction,
+        repeat,
+        color,
+        name: name.clone(),
+        user_data,
+    })
+}
+
+/// Add a `Slice (0x2022)` chunk (emitted in frame 0).
+pub fn AsepriteWriter.add_slice(mut w: AsepriteWriter, move slice: Slice) {
+    w.slices.push(slice)
+}
+
+/// Add an embedded `Tileset (0x2023)` chunk (ZLIB-compressed, emitted in frame 0).
+pub fn AsepriteWriter.add_tileset(
+    mut w: AsepriteWriter,
+    id: u32,
+    name: str,
+    num_tiles: u32,
+    tile_width: u16,
+    tile_height: u16,
+    raw_pixels: [u8],
+) fails { AseError } {
+    let tile_px: u64 = checked_mul_u64(tile_width.to_u64(), tile_height.to_u64())?
+    let all_px: u64 = checked_mul_u64(num_tiles.to_u64(), tile_px)?
+    let expected: u64 = checked_mul_u64(all_px, w.color_depth.bytes_per_pixel())?
+    if raw_pixels.len() != expected {
+        fail .InvalidWriterInput
+    }
+    let copy: Vec<u8> = Vec.with_capacity<u8>(expected)
+    copy.push_bytes(raw_pixels)
+    w.tilesets.push(WriterTileset {
+        id,
+        flags: TILESET_FLAG_EMBEDDED | TILESET_FLAG_EMPTY_IS_ZERO,
+        num_tiles,
+        tile_width,
+        tile_height,
+        base_index: 1i16,
+        name: name.clone(),
+        raw_pixels: copy,
+        compression_level: 6u8,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Wire Serialization Helpers
+// ---------------------------------------------------------------------------
+
+priv fn push_zeros(mut out: std.bytes.Bytes, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        out.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+priv fn push_ase_string(mut out: std.bytes.Bytes, s: str) {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    out.push_u16_le(raw.len().to_u16())
+    out.push_bytes(raw.view_of())
+}
+
+priv fn emit_chunk(mut frame_buf: std.bytes.Bytes, chunk_type: u16, payload: [u8], mut chunk_count: u32) {
+    let total_size: u32 = (CHUNK_HEADER_SIZE + payload.len()).to_u32()
+    frame_buf.push_u32_le(total_size)
+    frame_buf.push_u16_le(chunk_type)
+    frame_buf.push_bytes(payload)
+    chunk_count += 1u32
+}
+
+priv fn serialize_user_data(ud: UserData) -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let flags: u32 = 0u32
+    if ud.text is .Some(_) { flags |= 1u32 }
+    if ud.color is .Some(_) { flags |= 2u32 }
+    if ud.properties_raw is .Some(_) { flags |= 4u32 }
+    buf.push_u32_le(flags)
+    if ud.text is .Some(t) {
+        push_ase_string(mut buf, t)
+    }
+    if ud.color is .Some(c) {
+        buf.push_byte(c.r)
+        buf.push_byte(c.g)
+        buf.push_byte(c.b)
+        buf.push_byte(c.a)
+    }
+    if ud.properties_raw is .Some(raw) {
+        buf.push_bytes(raw.view_of())
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn serialize_palette(pal: Palette) -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let count: u64 = pal.colors.len()
+    if count == 0u64 {
+        buf.push_u32_le(0u32)
+        buf.push_u32_le(0u32)
+        buf.push_u32_le(0u32)
+        push_zeros(mut buf, 8u64)
+        return std.bytes.Bytes.into_vec(move buf)
+    }
+    buf.push_u32_le(count.to_u32())
+    buf.push_u32_le(0u32)
+    buf.push_u32_le((count - 1u64).to_u32())
+    push_zeros(mut buf, 8u64)
+    let i: u64 = 0u64
+    while i < count {
+        let has_name: bool = pal.names[i] is .Some(_)
+        buf.push_u16_le(if has_name { 1u16 } else { 0u16 })
+        let c: Rgba8 = pal.colors[i]
+        buf.push_byte(c.r)
+        buf.push_byte(c.g)
+        buf.push_byte(c.b)
+        buf.push_byte(c.a)
+        if pal.names[i] is .Some(nm) {
+            push_ase_string(mut buf, nm)
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn serialize_layer(layer: Layer) -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_u16_le(layer.flags)
+    let type_raw: u16 = match layer.layer_type {
+        .Normal => 0u16
+        .Group => 1u16
+        .Tilemap { .. } => 2u16
+    }
+    buf.push_u16_le(type_raw)
+    buf.push_u16_le(layer.child_level)
+    buf.push_u16_le(0u16)
+    buf.push_u16_le(0u16)
+    buf.push_u16_le(layer.blend_mode.to_u16())
+    buf.push_byte(layer.opacity)
+    push_zeros(mut buf, 3u64)
+    push_ase_string(mut buf, layer.name)
+    if layer.layer_type is .Tilemap { tileset_index } {
+        buf.push_u32_le(tileset_index)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn serialize_color_profile(cp: ColorProfile) -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_u16_le(cp.profile_type.to_u16())
+    buf.push_u16_le(cp.flags)
+    buf.push_u32_le(cp.fixed_gamma)
+    push_zeros(mut buf, 8u64)
+    if cp.profile_type is .Icc {
+        buf.push_u32_le(cp.icc_data.len().to_u32())
+        buf.push_bytes(cp.icc_data.view_of())
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn serialize_external_files(files: Vec<ExternalFile>) -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_u32_le(files.len().to_u32())
+    push_zeros(mut buf, 8u64)
+    let i: u64 = 0u64
+    let n: u64 = files.len()
+    while i < n {
+        buf.push_u32_le(files[i].id)
+        buf.push_byte(files[i].entry_type)
+        push_zeros(mut buf, 7u64)
+        push_ase_string(mut buf, files[i].name)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn serialize_tags(tags: Vec<Tag>) -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_u16_le(tags.len().to_u16())
+    push_zeros(mut buf, 8u64)
+    let i: u64 = 0u64
+    let n: u64 = tags.len()
+    while i < n {
+        buf.push_u16_le(tags[i].from_frame)
+        buf.push_u16_le(tags[i].to_frame)
+        buf.push_byte(tags[i].direction.to_u8())
+        buf.push_u16_le(tags[i].repeat)
+        push_zeros(mut buf, 6u64)
+        buf.push_byte(tags[i].color.r)
+        buf.push_byte(tags[i].color.g)
+        buf.push_byte(tags[i].color.b)
+        buf.push_byte(0u8)
+        push_ase_string(mut buf, tags[i].name)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn serialize_slice(sl: Slice) -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let has_9: bool = false
+    let has_pv: bool = false
+    let ki: u64 = 0u64
+    while ki < sl.keys.len() {
+        if sl.keys[ki].nine_patch is .Some(_) { has_9 = true }
+        if sl.keys[ki].pivot is .Some(_) { has_pv = true }
+        ki += 1u64
+    }
+    let flags: u32 = (if has_9 { 1u32 } else { 0u32 }) | (if has_pv { 2u32 } else { 0u32 })
+    buf.push_u32_le(sl.keys.len().to_u32())
+    buf.push_u32_le(flags)
+    buf.push_u32_le(0u32)
+    push_ase_string(mut buf, sl.name)
+
+    ki = 0u64
+    while ki < sl.keys.len() {
+        let k: SliceKey = sl.keys[ki]
+        buf.push_u32_le(k.from_frame)
+        buf.push_u32_le(k.origin_x.to_u32())
+        buf.push_u32_le(k.origin_y.to_u32())
+        buf.push_u32_le(k.width)
+        buf.push_u32_le(k.height)
+        if has_9 {
+            let s9: Slice9 = k.nine_patch ?? Slice9 {
+                center_x: 0i32, center_y: 0i32, center_width: 0u32, center_height: 0u32,
+            }
+            buf.push_u32_le(s9.center_x.to_u32())
+            buf.push_u32_le(s9.center_y.to_u32())
+            buf.push_u32_le(s9.center_width)
+            buf.push_u32_le(s9.center_height)
+        }
+        if has_pv {
+            let pv: SlicePivot = k.pivot ?? SlicePivot { x: 0i32, y: 0i32 }
+            buf.push_u32_le(pv.x.to_u32())
+            buf.push_u32_le(pv.y.to_u32())
+        }
+        ki += 1u64
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn serialize_tileset(ts: WriterTileset) -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_u32_le(ts.id)
+    buf.push_u32_le(ts.flags)
+    buf.push_u32_le(ts.num_tiles)
+    buf.push_u16_le(ts.tile_width)
+    buf.push_u16_le(ts.tile_height)
+    buf.push_u16_le(ts.base_index.to_u16())
+    push_zeros(mut buf, 14u64)
+    push_ase_string(mut buf, ts.name)
+    let compressed: Vec<u8> = std.compress.deflate.deflate_zlib_level(ts.raw_pixels.view_of(), ts.compression_level)
+    buf.push_u32_le(compressed.len().to_u32())
+    buf.push_bytes(compressed.view_of())
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn serialize_cel(cel: WriterCel) -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_u16_le(cel.layer_index)
+    buf.push_u16_le(cel.x.to_u16())
+    buf.push_u16_le(cel.y.to_u16())
+    buf.push_byte(cel.opacity)
+    let cel_type: u16 = match cel.kind {
+        .RawImage => 0u16
+        .LinkedCel => 1u16
+        .CompressedImage => 2u16
+        .CompressedTilemap => 3u16
+    }
+    buf.push_u16_le(cel_type)
+    buf.push_u16_le(cel.z_index.to_u16())
+    push_zeros(mut buf, 5u64)
+
+    match cel.kind {
+        .RawImage => {
+            buf.push_u16_le(cel.width)
+            buf.push_u16_le(cel.height)
+            buf.push_bytes(cel.raw_bytes.view_of())
+        }
+        .LinkedCel => {
+            buf.push_u16_le(cel.linked_frame)
+        }
+        .CompressedImage => {
+            buf.push_u16_le(cel.width)
+            buf.push_u16_le(cel.height)
+            let compressed: Vec<u8> = std.compress.deflate.deflate_zlib_level(cel.raw_bytes.view_of(), cel.compression_level)
+            buf.push_bytes(compressed.view_of())
+        }
+        .CompressedTilemap => {
+            let tm: TilemapHeader = cel.tilemap ?? TilemapHeader {
+                width_tiles: cel.width,
+                height_tiles: cel.height,
+                bits_per_tile: 32u16,
+                bitmask_tile_id: 0x1FFF_FFFFu32,
+                bitmask_x_flip: 0x2000_0000u32,
+                bitmask_y_flip: 0x4000_0000u32,
+                bitmask_diag_flip: 0x8000_0000u32,
+            }
+            buf.push_u16_le(tm.width_tiles)
+            buf.push_u16_le(tm.height_tiles)
+            buf.push_u16_le(tm.bits_per_tile)
+            buf.push_u32_le(tm.bitmask_tile_id)
+            buf.push_u32_le(tm.bitmask_x_flip)
+            buf.push_u32_le(tm.bitmask_y_flip)
+            buf.push_u32_le(tm.bitmask_diag_flip)
+            push_zeros(mut buf, 10u64)
+            let compressed: Vec<u8> = std.compress.deflate.deflate_zlib_level(cel.raw_bytes.view_of(), cel.compression_level)
+            buf.push_bytes(compressed.view_of())
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn serialize_cel_extra(ex: CelExtra) -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(36u64)
+    buf.push_u32_le(ex.flags)
+    buf.push_u32_le(ex.precise_x.to_u32())
+    buf.push_u32_le(ex.precise_y.to_u32())
+    buf.push_u32_le(ex.precise_width.to_u32())
+    buf.push_u32_le(ex.precise_height.to_u32())
+    push_zeros(mut buf, 16u64)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Emit the complete `.aseprite` binary file.
+pub fn AsepriteWriter.finish(w: AsepriteWriter) -> Vec<u8> fails { AseError } {
+    if w.frame_durations.len() == 0u64 {
+        fail .InvalidWriterInput
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+
+    // 1. Reserve 128-byte file header (file_size patched at the end)
+    out.push_u32_le(0u32)
+    out.push_u16_le(HEADER_MAGIC)
+    out.push_u16_le(w.frame_durations.len().to_u16())
+    out.push_u16_le(w.width)
+    out.push_u16_le(w.height)
+    out.push_u16_le(w.color_depth.bits())
+    out.push_u32_le(w.flags)
+    out.push_u16_le(w.speed)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_byte(w.transparent_index)
+    push_zeros(mut out, 3u64)
+    let num_colors: u16 = if w.palette is .Some(pal) {
+        pal.colors.len().to_u16()
+    } else {
+        0u16
+    }
+    out.push_u16_le(num_colors)
+    out.push_byte(w.pixel_width)
+    out.push_byte(w.pixel_height)
+    out.push_u16_le(w.grid_x.to_u16())
+    out.push_u16_le(w.grid_y.to_u16())
+    out.push_u16_le(w.grid_width)
+    out.push_u16_le(w.grid_height)
+    push_zeros(mut out, 84u64)
+
+    // 2. Emit frames
+    let num_frames: u64 = w.frame_durations.len()
+    let fi: u64 = 0u64
+    while fi < num_frames {
+        let fbody: std.bytes.Bytes = std.bytes.Bytes.new()
+        let chunk_count: u32 = 0u32
+
+        if fi == 0u64 {
+            if w.color_profile is .Some(cp) {
+                let b: Vec<u8> = serialize_color_profile(cp)
+                emit_chunk(mut fbody, CHUNK_COLOR_PROFILE, b.view_of(), mut chunk_count)
+            }
+            if w.palette is .Some(pal) {
+                let b: Vec<u8> = serialize_palette(pal)
+                emit_chunk(mut fbody, CHUNK_PALETTE, b.view_of(), mut chunk_count)
+            }
+            if w.sprite_user_data is .Some(sud) {
+                // Emit empty OldPalette 0x0004 (0 packets) so asefile 0.3.8 sets UserDataContext::OldPalette
+                // without overwriting the modern Palette chunk emitted above.
+                let empty_old: [u8; 2] = [0u8, 0u8]
+                emit_chunk(mut fbody, CHUNK_OLD_PALETTE_4, empty_old, mut chunk_count)
+                let udb: Vec<u8> = serialize_user_data(sud)
+                emit_chunk(mut fbody, CHUNK_USER_DATA, udb.view_of(), mut chunk_count)
+            }
+            if w.external_files.len() > 0u64 {
+                let b: Vec<u8> = serialize_external_files(w.external_files)
+                emit_chunk(mut fbody, CHUNK_EXTERNAL_FILES, b.view_of(), mut chunk_count)
+            }
+            let tsi: u64 = 0u64
+            while tsi < w.tilesets.len() {
+                let b: Vec<u8> = serialize_tileset(w.tilesets[tsi])
+                emit_chunk(mut fbody, CHUNK_TILESET, b.view_of(), mut chunk_count)
+                tsi += 1u64
+            }
+            let li: u64 = 0u64
+            while li < w.layers.len() {
+                let b: Vec<u8> = serialize_layer(w.layers[li])
+                emit_chunk(mut fbody, CHUNK_LAYER, b.view_of(), mut chunk_count)
+                if w.layers[li].user_data is .Some(lud) {
+                    let udb: Vec<u8> = serialize_user_data(lud)
+                    emit_chunk(mut fbody, CHUNK_USER_DATA, udb.view_of(), mut chunk_count)
+                }
+                li += 1u64
+            }
+            if w.tags.len() > 0u64 {
+                let tb: Vec<u8> = serialize_tags(w.tags)
+                emit_chunk(mut fbody, CHUNK_TAGS, tb.view_of(), mut chunk_count)
+                // Determine last tag with user_data so we emit matching sequential UserData chunks
+                let last_ud_tag: i64 = -1i64
+                let ti: u64 = 0u64
+                while ti < w.tags.len() {
+                    if w.tags[ti].user_data is .Some(_) {
+                        last_ud_tag = ti.to_i64()
+                    }
+                    ti += 1u64
+                }
+                if last_ud_tag >= 0i64 {
+                    ti = 0u64
+                    while ti <= last_ud_tag.to_u64() {
+                        let udb: Vec<u8> = match w.tags[ti].user_data {
+                            .Some(tud) => serialize_user_data(tud)
+                            .None => {
+                                let empty_ud: UserData = UserData { text: .None, color: .None, properties_raw: .None }
+                                serialize_user_data(empty_ud)
+                            }
+                        }
+                        emit_chunk(mut fbody, CHUNK_USER_DATA, udb.view_of(), mut chunk_count)
+                        ti += 1u64
+                    }
+                }
+            }
+            let si: u64 = 0u64
+            while si < w.slices.len() {
+                let sb: Vec<u8> = serialize_slice(w.slices[si])
+                emit_chunk(mut fbody, CHUNK_SLICE, sb.view_of(), mut chunk_count)
+                if w.slices[si].user_data is .Some(sud) {
+                    let udb: Vec<u8> = serialize_user_data(sud)
+                    emit_chunk(mut fbody, CHUNK_USER_DATA, udb.view_of(), mut chunk_count)
+                }
+                si += 1u64
+            }
+        }
+
+        // Emit all cels belonging to this frame
+        let ci: u64 = 0u64
+        while ci < w.cels.len() {
+            if w.cels[ci].frame_index.to_u64() == fi {
+                let cb: Vec<u8> = serialize_cel(w.cels[ci])
+                emit_chunk(mut fbody, CHUNK_CEL, cb.view_of(), mut chunk_count)
+                if w.cels[ci].extra is .Some(ex) {
+                    let eb: Vec<u8> = serialize_cel_extra(ex)
+                    emit_chunk(mut fbody, CHUNK_CEL_EXTRA, eb.view_of(), mut chunk_count)
+                }
+                if w.cels[ci].user_data is .Some(cud) {
+                    let udb: Vec<u8> = serialize_user_data(cud)
+                    emit_chunk(mut fbody, CHUNK_USER_DATA, udb.view_of(), mut chunk_count)
+                }
+            }
+            ci += 1u64
+        }
+
+        let frame_bytes: u32 = (FRAME_HEADER_SIZE + fbody.len()).to_u32()
+        let old_chunks: u16 = if chunk_count < 0xFFFFu32 { chunk_count.to_u16() } else { 0xFFFFu16 }
+        out.push_u32_le(frame_bytes)
+        out.push_u16_le(FRAME_MAGIC)
+        out.push_u16_le(old_chunks)
+        out.push_u16_le(w.frame_durations[fi])
+        out.push_u16_le(0u16)
+        out.push_u32_le(chunk_count)
+        out.push_bytes(fbody.view_of())
+        fi += 1u64
+    }
+
+    let result: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    let total_len: u32 = result.len().to_u32()
+    let rs: [u8] = result.view_of_mut()
+    std.bytes.store_u32_le_slice(mut rs, 0u64, total_len)
+    result
+}

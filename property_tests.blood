@@ -1,0 +1,433 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `parse_header`, `FrameIter`,
+/// `ChunkIter`, `parse_cel_view` (RawImage zero-copy), `render_cel_rgba_into`, and
+/// `render_frame_rgba_into`; plus `std.Tape` round-trip property tests and zero-trap fuzzing.
+namespace aseprite
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_framing_and_raw_cel_walk(buf: [u8]) -> u64 fails { AseError } {
+    let hdr: AseHeader = parse_header(buf)?
+    let acc: u64 = hdr.width.to_u64()
+        + hdr.height.to_u64()
+        + hdr.frames.to_u64()
+        + hdr.color_depth.bits().to_u64()
+        + hdr.flags.to_u64()
+        + hdr.transparent_index.to_u64()
+
+    let fit: FrameIter = FrameIter.new(buf, hdr)?
+    loop {
+        let .Some(fv) = fit.next()? else { break }
+        acc = acc + fv.index.to_u64() + fv.duration_ms.to_u64() + fv.chunk_count.to_u64()
+        let cit: ChunkIter = fv.chunks()
+        loop {
+            let .Some(cv) = cit.next()? else { break }
+            acc = acc + cv.chunk_type.to_u64() + cv.data.len()
+            if cv.kind is .Cel {
+                let cel: CelView = parse_cel_view(cv.data, hdr.color_depth)?
+                acc = acc + cel.layer_index.to_u64() + cel.opacity.to_u64()
+                match cel.payload {
+                    .RawImage { width, height, pixels } => {
+                        acc = acc + width.to_u64() + height.to_u64() + pixels.len()
+                        let pi: u64 = 0u64
+                        while pi < pixels.len() {
+                            acc = acc + pixels[pi].to_u64()
+                            pi += 1u64
+                        }
+                    }
+                    .LinkedCel { frame_position } => {
+                        acc = acc + frame_position.to_u64()
+                    }
+                    .CompressedImage { width, height, zlib_data } => {
+                        acc = acc + width.to_u64() + height.to_u64() + zlib_data.len()
+                    }
+                    .CompressedTilemap { header, zlib_data } => {
+                        acc = acc + header.width_tiles.to_u64() + zlib_data.len()
+                    }
+                }
+            }
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_render_all_frames(file: AsepriteFile, mut out_rgba: [u8]) -> u64 fails { AseError } {
+    let acc: u64 = 0u64
+    let nf: u16 = file.num_frames()
+    let fi: u16 = 0u16
+    let needed: u64 = file.header.rgba_byte_len()
+    while fi < nf {
+        render_frame_rgba_into(file, fi, mut out_rgba)?
+        let i: u64 = 0u64
+        while i < needed {
+            acc = acc + out_rgba[i].to_u64()
+            i += 1u64
+        }
+        if file.num_layers() > 0u32 {
+            render_cel_rgba_into(file, fi, 0u16, mut out_rgba)?
+            acc = acc + out_rgba[0u64].to_u64()
+        }
+        fi += 1u16
+    }
+    acc
+}
+
+test "budget_zero_alloc_framing_raw_cel_and_compositor_all_depths" {
+    // 1. RGBA32 sprite with Raw + Compressed + Linked cels, Tags, Slices
+    let w1: AsepriteWriter = AsepriteWriter.new(8u16, 8u16, .Rgba32)?
+    let l0: u16 = w1.add_layer("BG", LAYER_FLAG_VISIBLE | LAYER_FLAG_BACKGROUND, .Normal, 255u8)
+    let l1: u16 = w1.add_layer("Tint", LAYER_FLAG_VISIBLE, .Multiply, 180u8)
+    let f0: u16 = w1.add_frame(100u16)
+    let f1: u16 = w1.add_frame(100u16)
+    let px0: Vec<u8> = Vec.filled<u8>(8u64 * 8u64 * 4u64, 0xCCu8)
+    let px1: Vec<u8> = Vec.filled<u8>(6u64 * 6u64 * 4u64, 0x80u8)
+    let _ = w1.add_cel_raw(f0, l0, 0i16, 0i16, 255u8, 8u16, 8u16, px0.view_of())?
+    let _ = w1.add_cel_compressed(f0, l1, 1i16, 1i16, 200u8, 6u16, 6u16, px1.view_of())?
+    let _ = w1.add_cel_linked(f1, l0, 0i16, 0i16, 255u8, f0)
+    let _ = w1.add_cel_raw(f1, l1, 2i16, 2i16, 220u8, 6u16, 6u16, px1.view_of())?
+    w1.add_tag("loop", 0u16, 1u16, .Forward, 0u16, Rgba8.new(255u8, 0u8, 0u8, 255u8), .None)
+    let raw1: Vec<u8> = w1.finish()?
+
+    let score_frame1: u64 = zero_alloc_framing_and_raw_cel_walk(raw1.view_of())?
+    assert score_frame1 > 0u64
+
+    let parsed1: AsepriteFile = parse(raw1.view_of())?
+    let out_buf: Vec<u8> = Vec.filled<u8>(8u64 * 8u64 * 4u64, 0u8)
+    let os: [u8] = out_buf.view_of_mut()
+    let score_r1: u64 = zero_alloc_render_all_frames(parsed1, mut os)?
+    assert score_r1 > 0u64
+
+    // 2. Indexed8 sprite (zero-alloc stack LUT rendering)
+    let w2: AsepriteWriter = AsepriteWriter.new(8u16, 8u16, .Indexed8)?
+    w2.set_transparent_index(0u8)
+    w2.set_palette([
+        Rgba8.new(0u8, 0u8, 0u8, 255u8),
+        Rgba8.new(220u8, 40u8, 60u8, 255u8),
+        Rgba8.new(40u8, 180u8, 220u8, 200u8),
+    ])
+    let _ = w2.add_frame(80u16)
+    let il0: u16 = w2.add_layer("IBG", LAYER_FLAG_VISIBLE | LAYER_FLAG_BACKGROUND, .Normal, 255u8)
+    let il1: u16 = w2.add_layer("IFG", LAYER_FLAG_VISIBLE, .Screen, 200u8)
+    let _ = w2.add_cel_raw(0u16, il0, 0i16, 0i16, 255u8, 8u16, 8u16, Vec.filled<u8>(64u64, 1u8).view_of())?
+    let _ = w2.add_cel_raw(0u16, il1, 1i16, 1i16, 255u8, 4u16, 4u16, Vec.filled<u8>(16u64, 2u8).view_of())?
+    let raw2: Vec<u8> = w2.finish()?
+    assert zero_alloc_framing_and_raw_cel_walk(raw2.view_of())? > 0u64
+    let parsed2: AsepriteFile = parse(raw2.view_of())?
+    assert zero_alloc_render_all_frames(parsed2, mut os)? > 0u64
+
+    // 3. Grayscale16 sprite (zero-alloc rendering)
+    let w3: AsepriteWriter = AsepriteWriter.new(8u16, 8u16, .Grayscale16)?
+    let _ = w3.add_frame(80u16)
+    let gl0: u16 = w3.add_layer("GBG", LAYER_FLAG_VISIBLE, .Normal, 255u8)
+    let _ = w3.add_cel_raw(0u16, gl0, 0i16, 0i16, 255u8, 8u16, 8u16, Vec.filled<u8>(128u64, 0x90u8).view_of())?
+    let raw3: Vec<u8> = w3.finish()?
+    let parsed3: AsepriteFile = parse(raw3.view_of())?
+    assert zero_alloc_render_all_frames(parsed3, mut os)? > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Tests
+// ---------------------------------------------------------------------------
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn draw_ascii_str(mut t: std.Tape, max_len: u64) -> str {
+    let n: u64 = 1u64 + t.pick(max_len)
+    let b: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        b.push((97u64 + t.pick(26u64)).to_u8())
+        i += 1u64
+    }
+    std.text.from_utf8(b) ?? "a"
+}
+
+test "prop_blend_math_invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..120u64 {
+        let a: u8 = t.pick(256u64).to_u8()
+        let b: u8 = t.pick(256u64).to_u8()
+        // Symmetry & identities of mul_un8
+        assert mul_un8(a, b) == mul_un8(b, a)
+        assert mul_un8(a, 0u8) == 0u8
+        assert mul_un8(a, 255u8) == a
+
+        // blend8 boundary identities
+        assert blend8(a, b, 0u8) == a
+        assert blend8(a, b, 255u8) == b
+        assert blend8(a, a, t.pick(256u64).to_u8()) == a
+
+        // blend_normal identities
+        let back: Rgba8 = Rgba8.new(a, b, t.pick(256u64).to_u8(), (1u64 + t.pick(255u64)).to_u8())
+        let opaque_src: Rgba8 = Rgba8.new(t.pick(256u64).to_u8(), t.pick(256u64).to_u8(), t.pick(256u64).to_u8(), 255u8)
+        assert blend_normal(back, opaque_src, 255u8) == opaque_src
+        assert blend_normal(back, opaque_src, 0u8) == back
+    }
+}
+
+test "prop_writer_roundtrip_rgba32_compressed_raw_and_linked" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let modes: [BlendMode; 6] = [.Normal, .Multiply, .Screen, .Overlay, .Addition, .Difference]
+    for _ in 0u64..12u64 {
+        let w: u16 = (2u64 + t.pick(11u64)).to_u16()
+        let h: u16 = (2u64 + t.pick(11u64)).to_u16()
+        let wr: AsepriteWriter = AsepriteWriter.new(w, h, .Rgba32)?
+        let n_frames: u64 = 1u64 + t.pick(3u64)
+        let fi: u64 = 0u64
+        while fi < n_frames {
+            let _ = wr.add_frame((40u64 + t.pick(200u64)).to_u16())
+            fi += 1u64
+        }
+        let n_layers: u64 = 1u64 + t.pick(3u64)
+        let li: u64 = 0u64
+        while li < n_layers {
+            let nm: str = draw_ascii_str(mut t, 8u64)
+            let vis: u16 = if t.pick(4u64) == 0u64 { 0u16 } else { LAYER_FLAG_VISIBLE }
+            let bm: BlendMode = modes[t.pick(6u64)]
+            let op: u8 = t.pick(256u64).to_u8()
+            let _ = wr.add_layer(nm, vis, bm, op)
+            li += 1u64
+        }
+
+        // Populate frame 0 with Raw or Compressed cels, subsequent frames with Linked or Compressed
+        li = 0u64
+        while li < n_layers {
+            let cw: u16 = (1u64 + t.pick(w.to_u64())).to_u16()
+            let ch: u16 = (1u64 + t.pick(h.to_u64())).to_u16()
+            let cx: i16 = t.pick((w - cw + 1u16).to_u64()).to_i16()
+            let cy: i16 = t.pick((h - ch + 1u16).to_u64()).to_i16()
+            let plen: u64 = cw.to_u64() * ch.to_u64() * 4u64
+            let px: Vec<u8> = Vec.with_capacity<u8>(plen)
+            let pi: u64 = 0u64
+            while pi < plen {
+                px.push(t.pick(256u64).to_u8())
+                pi += 1u64
+            }
+            let cop: u8 = t.pick(256u64).to_u8()
+            if t.pick(2u64) == 0u64 {
+                let _ = wr.add_cel_raw(0u16, li.to_u16(), cx, cy, cop, cw, ch, px.view_of())?
+            } else {
+                let _ = wr.add_cel_compressed(0u16, li.to_u16(), cx, cy, cop, cw, ch, px.view_of())?
+            }
+            if n_frames > 1u64 {
+                let _ = wr.add_cel_linked(1u16, li.to_u16(), cx, cy, cop, 0u16)
+            }
+            li += 1u64
+        }
+
+        wr.add_tag(draw_ascii_str(mut t, 6u64), 0u16, (n_frames - 1u64).to_u16(), .Forward, 0u16, Rgba8.new(200u8, 100u8, 50u8, 255u8), .None)
+        let encoded: Vec<u8> = wr.finish()?
+
+        let parsed: AsepriteFile = parse(encoded.view_of())?
+        assert parsed.width() == w && parsed.height() == h
+        assert parsed.num_frames() == n_frames.to_u16()
+        assert parsed.num_layers() == n_layers.to_u32()
+        assert parsed.tags.len() == 1u64
+
+        let img0: Vec<u8> = render_frame_rgba(parsed, 0u16)?
+        assert img0.len() == w.to_u64() * h.to_u64() * 4u64
+        if n_frames > 1u64 {
+            let img1: Vec<u8> = render_frame_rgba(parsed, 1u16)?
+            assert slice_eq(img0.view_of(), img1.view_of())
+        }
+    }
+}
+
+test "prop_writer_roundtrip_indexed8_and_grayscale16" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..12u64 {
+        let w: u16 = (2u64 + t.pick(10u64)).to_u16()
+        let h: u16 = (2u64 + t.pick(10u64)).to_u16()
+        let is_indexed: bool = t.pick(2u64) == 0u64
+
+        if is_indexed {
+            let wr: AsepriteWriter = AsepriteWriter.new(w, h, .Indexed8)?
+            let pal_n: u64 = 4u64 + t.pick(13u64)
+            let pal_cols: Vec<Rgba8> = Vec.with_capacity<Rgba8>(pal_n)
+            let pi: u64 = 0u64
+            while pi < pal_n {
+                pal_cols.push(Rgba8.new(
+                    t.pick(256u64).to_u8(),
+                    t.pick(256u64).to_u8(),
+                    t.pick(256u64).to_u8(),
+                    t.pick(256u64).to_u8(),
+                ))
+                pi += 1u64
+            }
+            wr.set_palette(pal_cols.view_of())
+            wr.set_transparent_index(0u8)
+            let _ = wr.add_frame(100u16)
+            let l0: u16 = wr.add_layer("BG", LAYER_FLAG_VISIBLE | LAYER_FLAG_BACKGROUND, .Normal, 255u8)
+            let n_px: u64 = w.to_u64() * h.to_u64()
+            let idx_px: Vec<u8> = Vec.with_capacity<u8>(n_px)
+            let k: u64 = 0u64
+            while k < n_px {
+                idx_px.push(t.pick(pal_n).to_u8())
+                k += 1u64
+            }
+            let _ = wr.add_cel_compressed(0u16, l0, 0i16, 0i16, 255u8, w, h, idx_px.view_of())?
+            let raw: Vec<u8> = wr.finish()?
+            let f: AsepriteFile = parse(raw.view_of())?
+            let img: Vec<u8> = render_frame_rgba(f, 0u16)?
+            // Verify every pixel matches palette entry directly (single opaque background layer)
+            k = 0u64
+            while k < n_px {
+                let c: Rgba8 = pal_cols[idx_px[k].to_u64()]
+                assert img[k * 4u64] == c.r && img[k * 4u64 + 1u64] == c.g
+                assert img[k * 4u64 + 2u64] == c.b && img[k * 4u64 + 3u64] == c.a
+                k += 1u64
+            }
+        } else {
+            let wr: AsepriteWriter = AsepriteWriter.new(w, h, .Grayscale16)?
+            let _ = wr.add_frame(100u16)
+            let l0: u16 = wr.add_layer("G", LAYER_FLAG_VISIBLE, .Normal, 255u8)
+            let n_px: u64 = w.to_u64() * h.to_u64()
+            let g_px: Vec<u8> = Vec.with_capacity<u8>(n_px * 2u64)
+            let k: u64 = 0u64
+            while k < n_px * 2u64 {
+                g_px.push(t.pick(256u64).to_u8())
+                k += 1u64
+            }
+            let _ = wr.add_cel_compressed(0u16, l0, 0i16, 0i16, 255u8, w, h, g_px.view_of())?
+            let raw: Vec<u8> = wr.finish()?
+            let f: AsepriteFile = parse(raw.view_of())?
+            let img: Vec<u8> = render_frame_rgba(f, 0u16)?
+            k = 0u64
+            while k < n_px {
+                let v: u8 = g_px[k * 2u64]
+                let a: u8 = g_px[k * 2u64 + 1u64]
+                assert img[k * 4u64] == v && img[k * 4u64 + 1u64] == v
+                assert img[k * 4u64 + 2u64] == v && img[k * 4u64 + 3u64] == a
+                k += 1u64
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Testing
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fuzz_try_inner(buf: [u8]) -> u64 fails { AseError } {
+    let lim: AseLimits = AseLimits {
+        max_width: 64u16,
+        max_height: 64u16,
+        max_frames: 16u16,
+        max_layers: 32u32,
+        max_chunks_per_frame: 64u32,
+        max_decompressed_bytes: 65_536u64,
+        max_tags: 32u32,
+        max_slices: 32u32,
+        max_slice_keys: 64u32,
+        max_palette_entries: 512u32,
+        max_external_files: 32u32,
+        max_tilesets: 16u32,
+        max_icc_bytes: 4096u64,
+    }
+    let f: AsepriteFile = parse_with_limits(buf, lim)?
+    let acc: u64 = f.width().to_u64() + f.height().to_u64() + f.num_frames().to_u64() + f.num_layers().to_u64()
+    if f.num_frames() > 0u16 {
+        let img: Vec<u8> = render_frame_rgba(f, 0u16)?
+        if img.len() > 0u64 {
+            acc = acc + img[0u64].to_u64()
+        }
+    }
+    acc
+}
+
+priv fn fuzz_try(buf: [u8]) -> u64 {
+    fuzz_try_inner(buf) catch {
+        AseError.Truncated { .. }
+        | AseError.IntegerOverflow
+        | AseError.InvalidFileMagic { .. }
+        | AseError.InvalidFrameMagic { .. }
+        | AseError.InvalidColorDepth { .. }
+        | AseError.InvalidDimensions { .. }
+        | AseError.InvalidFrameSize { .. }
+        | AseError.InvalidChunkSize { .. }
+        | AseError.InvalidLayerType { .. }
+        | AseError.InvalidBlendMode { .. }
+        | AseError.InvalidCelType { .. }
+        | AseError.InvalidLoopDirection { .. }
+        | AseError.InvalidColorProfile { .. }
+        | AseError.InvalidUtf8
+        | AseError.InvalidPalette
+        | AseError.InvalidPaletteIndex { .. }
+        | AseError.InvalidLayerHierarchy { .. }
+        | AseError.DuplicateCel { .. }
+        | AseError.InvalidCelReference { .. }
+        | AseError.InvalidTilemap { .. }
+        | AseError.DanglingUserData
+        | AseError.InvalidZlib
+        | AseError.LimitExceeded { .. }
+        | AseError.FrameOutOfBounds { .. }
+        | AseError.LayerOutOfBounds { .. }
+        | AseError.BufferTooSmall { .. }
+        | AseError.InvalidWriterInput => 0u64,
+    }
+}
+
+test "fuzz_aseprite_arbitrary_and_mutated_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Build a valid RGBA seed and a valid Indexed seed to mutate & truncate
+    let w1: AsepriteWriter = AsepriteWriter.new(6u16, 4u16, .Rgba32)?
+    let _ = w1.add_frame(100u16)
+    let _ = w1.add_frame(100u16)
+    let l0: u16 = w1.add_layer("L0", LAYER_FLAG_VISIBLE, .Normal, 255u8)
+    let _ = w1.add_cel_compressed(0u16, l0, 0i16, 0i16, 255u8, 6u16, 4u16, Vec.filled<u8>(96u64, 0x77u8).view_of())?
+    let _ = w1.add_cel_linked(1u16, l0, 0i16, 0i16, 255u8, 0u16)
+    w1.add_tag("t", 0u16, 1u16, .Forward, 0u16, Rgba8.new(1u8, 2u8, 3u8, 255u8), .None)
+    let seed_rgba: Vec<u8> = w1.finish()?
+
+    let w2: AsepriteWriter = AsepriteWriter.new(4u16, 4u16, .Indexed8)?
+    w2.set_palette([Rgba8.new(0u8, 0u8, 0u8, 0u8), Rgba8.new(255u8, 100u8, 50u8, 255u8)])
+    let _ = w2.add_frame(80u16)
+    let il0: u16 = w2.add_layer("I0", LAYER_FLAG_VISIBLE, .Normal, 255u8)
+    let _ = w2.add_cel_raw(0u16, il0, 0i16, 0i16, 255u8, 4u16, 4u16, Vec.filled<u8>(16u64, 1u8).view_of())?
+    let seed_idx: Vec<u8> = w2.finish()?
+
+    for _ in 0u64..40u64 {
+        // 1. Completely arbitrary bytes
+        let arb: Vec<u8> = draw_bytes(mut t, 260u64)
+        let _ = fuzz_try(arb.view_of())
+
+        // 2. Mutated + truncated RGBA sprite
+        let m1: Vec<u8> = seed_rgba.clone()
+        let flips1: u64 = 1u64 + t.pick(8u64)
+        let k1: u64 = 0u64
+        while k1 < flips1 {
+            let pos: u64 = t.pick(m1.len())
+            m1[pos] = t.pick(256u64).to_u8()
+            k1 += 1u64
+        }
+        let tr1: u64 = t.pick(m1.len() + 1u64)
+        let _ = fuzz_try(m1.view_of()[0u64..tr1])
+
+        // 3. Mutated + truncated Indexed sprite
+        let m2: Vec<u8> = seed_idx.clone()
+        let flips2: u64 = 1u64 + t.pick(8u64)
+        let k2: u64 = 0u64
+        while k2 < flips2 {
+            let pos: u64 = t.pick(m2.len())
+            m2[pos] = t.pick(256u64).to_u8()
+            k2 += 1u64
+        }
+        let tr2: u64 = t.pick(m2.len() + 1u64)
+        let _ = fuzz_try(m2.view_of()[0u64..tr2])
+    }
+}

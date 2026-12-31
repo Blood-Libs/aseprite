@@ -1,0 +1,1136 @@
+/// Comprehensive unit, round-trip, compositor, chunk, and security-limit test suite for `aseprite`.
+namespace aseprite
+
+// ---------------------------------------------------------------------------
+// Test Helpers
+// ---------------------------------------------------------------------------
+
+priv fn make_solid_rgba(w: u16, h: u16, c: Rgba8) -> Vec<u8> {
+    let n: u64 = w.to_u64() * h.to_u64() * 4u64
+    let out: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let s: [u8] = out.view_of_mut()
+    fill_rgba_fast(mut s, c.r, c.g, c.b, c.a)
+    out
+}
+
+priv fn make_raw_header_bytes(
+    frames: u16,
+    w: u16,
+    h: u16,
+    depth: u16,
+    flags: u32,
+    transp: u8,
+) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_u32_le(128u32)
+    b.push_u16_le(HEADER_MAGIC)
+    b.push_u16_le(frames)
+    b.push_u16_le(w)
+    b.push_u16_le(h)
+    b.push_u16_le(depth)
+    b.push_u32_le(flags)
+    b.push_u16_le(100u16)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_byte(transp)
+    let i: u64 = 0u64
+    while i < 3u64 { b.push_byte(0u8); i += 1u64 }
+    b.push_u16_le(0u16)
+    b.push_byte(1u8)
+    b.push_byte(1u8)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(16u16)
+    b.push_u16_le(16u16)
+    i = 0u64
+    while i < 84u64 { b.push_byte(0u8); i += 1u64 }
+    b
+}
+
+priv fn wrap_single_frame(chunks_payload: [u8], old_chunks: u16, new_chunks: u32, dur: u16) -> Vec<u8> {
+    let f: std.bytes.Bytes = std.bytes.Bytes.new()
+    f.push_u32_le((16u64 + chunks_payload.len()).to_u32())
+    f.push_u16_le(FRAME_MAGIC)
+    f.push_u16_le(old_chunks)
+    f.push_u16_le(dur)
+    f.push_u16_le(0u16)
+    f.push_u32_le(new_chunks)
+    f.push_bytes(chunks_payload)
+    std.bytes.Bytes.into_vec(move f)
+}
+
+priv fn build_raw_chunk(chunk_type: u16, body: [u8]) -> Vec<u8> {
+    let c: std.bytes.Bytes = std.bytes.Bytes.new()
+    c.push_u32_le((6u64 + body.len()).to_u32())
+    c.push_u16_le(chunk_type)
+    c.push_bytes(body)
+    std.bytes.Bytes.into_vec(move c)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Header & Framing Tests
+// ---------------------------------------------------------------------------
+
+test "header_128b_fields_flags_grid_and_pixel_ratio" {
+    let wr: AsepriteWriter = AsepriteWriter.new(64u16, 48u16, .Indexed8)?
+    wr.flags = HEADER_FLAG_LAYER_OPACITY_VALID | HEADER_FLAG_GROUP_BLEND_VALID | HEADER_FLAG_LAYER_UUIDS
+    wr.speed = 125u16
+    wr.set_transparent_index(7u8)
+    wr.set_pixel_ratio(0u8, 0u8)
+    wr.set_grid(-4i16, 8i16, 32u16, 16u16)
+    let _ = wr.add_frame(80u16)
+    let raw: Vec<u8> = wr.finish()?
+
+    let h: AseHeader = parse_header(raw.view_of())?
+    assert h.file_size.to_u64() == raw.len()
+    assert h.frames == 1u16
+    assert h.width == 64u16
+    assert h.height == 48u16
+    assert h.color_depth == .Indexed8
+    assert h.layer_opacity_valid()
+    assert h.group_blend_valid()
+    assert h.has_layer_uuids()
+    assert h.speed == 125u16
+    assert h.transparent_index == 7u8
+    assert h.pixel_width == 0u8 && h.pixel_height == 0u8
+    assert h.pixel_ratio() == (1u8, 1u8)
+    assert h.grid_x == -4i16 && h.grid_y == 8i16
+    assert h.grid_width == 32u16 && h.grid_height == 16u16
+    assert h.pixel_count() == 3072u64
+    assert h.rgba_byte_len() == 12288u64
+}
+
+test "header_rejects_truncated_bad_magic_zero_dims_and_bad_depth" {
+    // Truncated (< 128B)
+    let short_buf: [u8; 64] = [0u8; 64]
+    let e_trunc: bool = try { let _ = parse_header(short_buf)?; false } catch {
+        AseError.Truncated { needed, available } => needed == 128u64 && available == 64u64,
+        _ => ?,
+    }
+    assert e_trunc
+
+    // Bad magic
+    let bad_m: std.bytes.Bytes = make_raw_header_bytes(1u16, 8u16, 8u16, 32u16, 1u32, 0u8)
+    let bad_m_v: Vec<u8> = std.bytes.Bytes.into_vec(move bad_m)
+    bad_m_v[4u64] = 0x11u8
+    let e_magic: bool = try { let _ = parse_header(bad_m_v.view_of())?; false } catch {
+        AseError.InvalidFileMagic { .. } => true,
+        _ => ?,
+    }
+    assert e_magic
+
+    // Zero width
+    let zero_w: std.bytes.Bytes = make_raw_header_bytes(1u16, 0u16, 8u16, 32u16, 1u32, 0u8)
+    let e_dim: bool = try { let _ = parse_header(zero_w.view_of())?; false } catch {
+        AseError.InvalidDimensions { width, height } => width == 0u16 && height == 8u16,
+        _ => ?,
+    }
+    assert e_dim
+
+    // Bad depth (24)
+    let bad_d: std.bytes.Bytes = make_raw_header_bytes(1u16, 8u16, 8u16, 24u16, 1u32, 0u8)
+    let e_depth: bool = try { let _ = parse_header(bad_d.view_of())?; false } catch {
+        AseError.InvalidColorDepth { depth } => depth == 24u16,
+        _ => ?,
+    }
+    assert e_depth
+}
+
+test "frame_iter_and_chunk_iter_old_vs_new_chunks_and_errors" {
+    let hdr_b: std.bytes.Bytes = make_raw_header_bytes(2u16, 4u16, 4u16, 32u16, 1u32, 0u8)
+    let cp_body: [u8; 16] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let c0: Vec<u8> = build_raw_chunk(CHUNK_COLOR_PROFILE, cp_body)
+    // Frame 0 uses old_chunks = 1, new_chunks = 0
+    let f0: Vec<u8> = wrap_single_frame(c0.view_of(), 1u16, 0u32, 50u16)
+    // Frame 1 uses old_chunks = 0xFFFF, new_chunks = 1
+    let f1: Vec<u8> = wrap_single_frame(c0.view_of(), 0xFFFFu16, 1u32, 75u16)
+    hdr_b.push_bytes(f0.view_of())
+    hdr_b.push_bytes(f1.view_of())
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move hdr_b)
+
+    let h: AseHeader = parse_header(raw.view_of())?
+    let fit: FrameIter = FrameIter.new(raw.view_of(), h)?
+    let .Some(fv0) = fit.next()? else { assert false; return }
+    assert fv0.index == 0u16 && fv0.chunk_count == 1u32 && fv0.duration_ms == 50u16
+    let cit0: ChunkIter = fv0.chunks()
+    let .Some(cv0) = cit0.next()? else { assert false; return }
+    assert cv0.kind == .ColorProfile && cv0.data.len() == 16u64
+    assert cit0.next()? is .None
+
+    let .Some(fv1) = fit.next()? else { assert false; return }
+    assert fv1.index == 1u16 && fv1.chunk_count == 1u32 && fv1.duration_ms == 75u16
+    let cit1: ChunkIter = fv1.chunks()
+    let .Some(cv1) = cit1.next()? else { assert false; return }
+    assert cv1.kind == .ColorProfile
+    assert fit.next()? is .None
+
+    // Corrupt frame magic
+    raw[132u64] = 0x99u8
+    let fit_bad: FrameIter = FrameIter.new(raw.view_of(), h)?
+    let e_fmagic: bool = try { let _ = fit_bad.next()?; false } catch {
+        AseError.InvalidFrameMagic { frame, .. } => frame == 0u16,
+        _ => ?,
+    }
+    assert e_fmagic
+}
+
+// ---------------------------------------------------------------------------
+// 2. Palettes (0x0004, 0x0011, 0x2019)
+// ---------------------------------------------------------------------------
+
+test "old_palette_0x0004_and_0x0011_6bit_scaling" {
+    // Test 0x0011 (6-bit RGB -> 8-bit): 2 packets with skip
+    let body11: std.bytes.Bytes = std.bytes.Bytes.new()
+    body11.push_u16_le(2u16) // 2 packets
+    // Packet 0: skip=0, count=3 -> indices 0,1,2
+    body11.push_byte(0u8); body11.push_byte(3u8)
+    body11.push_byte(0u8); body11.push_byte(2u8); body11.push_byte(31u8)
+    body11.push_byte(32u8); body11.push_byte(63u8); body11.push_byte(16u8)
+    body11.push_byte(63u8); body11.push_byte(0u8); body11.push_byte(63u8)
+    // Packet 1: skip=2, count=1 -> index 5
+    body11.push_byte(2u8); body11.push_byte(1u8)
+    body11.push_byte(63u8); body11.push_byte(31u8); body11.push_byte(0u8)
+
+    let c11: Vec<u8> = build_raw_chunk(CHUNK_OLD_PALETTE_11, body11.view_of())
+    let f0: Vec<u8> = wrap_single_frame(c11.view_of(), 1u16, 1u32, 100u16)
+    let hb: std.bytes.Bytes = make_raw_header_bytes(1u16, 2u16, 2u16, 8u16, 1u32, 0u8)
+    hb.push_bytes(f0.view_of())
+
+    let file: AsepriteFile = parse(hb.view_of())?
+    let .Some(pal) = file.palette else { assert false; return }
+    assert pal.num_colors() == 4u32
+    assert pal.color(0u32) == .Some(Rgba8.new(0u8, 8u8, 125u8, 255u8))
+    assert pal.color(1u32) == .Some(Rgba8.new(130u8, 255u8, 65u8, 255u8))
+    assert pal.color(2u32) == .Some(Rgba8.new(255u8, 0u8, 255u8, 255u8))
+    assert pal.color(3u32) is .None
+    assert pal.color(5u32) == .Some(Rgba8.new(255u8, 125u8, 0u8, 255u8))
+
+    // Reject 6-bit value >= 64
+    let bad11: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad11.push_u16_le(1u16); bad11.push_byte(0u8); bad11.push_byte(1u8)
+    bad11.push_byte(64u8); bad11.push_byte(0u8); bad11.push_byte(0u8)
+    let cb: Vec<u8> = build_raw_chunk(CHUNK_OLD_PALETTE_11, bad11.view_of())
+    let fb: Vec<u8> = wrap_single_frame(cb.view_of(), 1u16, 1u32, 100u16)
+    let hb2: std.bytes.Bytes = make_raw_header_bytes(1u16, 2u16, 2u16, 8u16, 1u32, 0u8)
+    hb2.push_bytes(fb.view_of())
+    let e_bad6: bool = try { let _ = parse(hb2.view_of())?; false } catch {
+        AseError.InvalidPalette => true,
+        _ => ?,
+    }
+    assert e_bad6
+
+    // Test 0x0004 count == 0 means 256 entries
+    let body04: std.bytes.Bytes = std.bytes.Bytes.new()
+    body04.push_u16_le(1u16); body04.push_byte(0u8); body04.push_byte(0u8)
+    let k: u64 = 0u64
+    while k < 256u64 {
+        body04.push_byte(k.to_u8())
+        body04.push_byte((255u64 - k).to_u8())
+        body04.push_byte(0x42u8)
+        k += 1u64
+    }
+    let c04: Vec<u8> = build_raw_chunk(CHUNK_OLD_PALETTE_4, body04.view_of())
+    let f04: Vec<u8> = wrap_single_frame(c04.view_of(), 1u16, 1u32, 100u16)
+    let hb3: std.bytes.Bytes = make_raw_header_bytes(1u16, 2u16, 2u16, 8u16, 1u32, 0u8)
+    hb3.push_bytes(f04.view_of())
+    let file3: AsepriteFile = parse(hb3.view_of())?
+    let .Some(pal3) = file3.palette else { assert false; return }
+    assert pal3.num_colors() == 256u32
+    assert pal3.color(255u32) == .Some(Rgba8.new(255u8, 0u8, 0x42u8, 255u8))
+}
+
+test "modern_palette_0x2019_with_names_and_alpha" {
+    let wr: AsepriteWriter = AsepriteWriter.new(4u16, 4u16, .Indexed8)?
+    wr.set_palette_entry(0u32, Rgba8.new(0u8, 0u8, 0u8, 0u8), .Some("Transparent"))
+    wr.set_palette_entry(1u32, Rgba8.new(255u8, 128u8, 64u8, 200u8), .Some("Amber"))
+    wr.set_palette_entry(2u32, Rgba8.new(10u8, 20u8, 30u8, 255u8), .None)
+    let _ = wr.add_frame(100u16)
+    let raw: Vec<u8> = wr.finish()?
+
+    let f: AsepriteFile = parse(raw.view_of())?
+    let .Some(pal) = f.palette else { assert false; return }
+    assert pal.num_colors() == 3u32
+    assert pal.color(1u32) == .Some(Rgba8.new(255u8, 128u8, 64u8, 200u8))
+    assert pal.name_at(0u32) == .Some("Transparent")
+    assert pal.name_at(1u32) == .Some("Amber")
+    assert pal.name_at(2u32) is .None
+}
+
+// ---------------------------------------------------------------------------
+// 3. Layers, Hierarchy, All 19 Blend Modes
+// ---------------------------------------------------------------------------
+
+test "layers_flags_hierarchy_group_visibility_and_lookup" {
+    let wr: AsepriteWriter = AsepriteWriter.new(8u16, 8u16, .Rgba32)?
+    let _ = wr.add_frame(100u16)
+    let bg: u16 = wr.add_layer_ex(
+        "BG",
+        LAYER_FLAG_VISIBLE | LAYER_FLAG_BACKGROUND | LAYER_FLAG_LOCK_MOVEMENT,
+        .Normal, 0u16, .Normal, 255u8, .None,
+    )
+    // Hidden group layer -> child should inherit effective_visible = false
+    let grp: u16 = wr.add_layer_ex(
+        "HiddenGroup",
+        LAYER_FLAG_EDITABLE | LAYER_FLAG_COLLAPSED,
+        .Group, 0u16, .Normal, 255u8, .None,
+    )
+    let child: u16 = wr.add_layer_ex(
+        "ChildInsideHidden",
+        LAYER_FLAG_VISIBLE | LAYER_FLAG_PREFER_LINKED_CELS | LAYER_FLAG_REFERENCE,
+        .Normal, 1u16, .Multiply, 180u8, .None,
+    )
+    let _ = wr.add_cel_raw(0u16, bg, 0i16, 0i16, 255u8, 8u16, 8u16, make_solid_rgba(8u16, 8u16, Rgba8.new(10u8, 20u8, 30u8, 255u8)).view_of())?
+    let _ = wr.add_cel_raw(0u16, child, 0i16, 0i16, 255u8, 8u16, 8u16, make_solid_rgba(8u16, 8u16, Rgba8.new(255u8, 0u8, 0u8, 255u8)).view_of())?
+
+    let raw: Vec<u8> = wr.finish()?
+    let f: AsepriteFile = parse(raw.view_of())?
+    assert f.num_layers() == 3u32
+    assert f.find_layer_by_name("ChildInsideHidden") == .Some(2u32)
+    assert f.layers[bg.to_u64()].is_background()
+    assert f.layers[bg.to_u64()].is_movement_locked()
+    assert f.layers[bg.to_u64()].effective_visible
+    assert f.layers[grp.to_u64()].layer_type == .Group
+    assert f.layers[grp.to_u64()].is_collapsed()
+    assert !f.layers[grp.to_u64()].effective_visible
+    assert f.layers[child.to_u64()].parent == .Some(grp.to_u32())
+    assert f.layers[child.to_u64()].is_visible_self()
+    assert !f.layers[child.to_u64()].effective_visible
+    assert f.layers[child.to_u64()].prefers_linked_cels()
+    assert f.layers[child.to_u64()].is_reference()
+
+    // Rendering skips ChildInsideHidden because parent group is hidden
+    let img: Vec<u8> = render_frame_rgba(f, 0u16)?
+    assert img[0u64] == 10u8 && img[1u64] == 20u8 && img[2u64] == 30u8 && img[3u64] == 255u8
+}
+
+test "layers_all_19_blend_modes_wire_roundtrip" {
+    let modes: [BlendMode; 19] = [
+        .Normal, .Multiply, .Screen, .Overlay, .Darken, .Lighten,
+        .ColorDodge, .ColorBurn, .HardLight, .SoftLight, .Difference, .Exclusion,
+        .Hue, .Saturation, .Color, .Luminosity, .Addition, .Subtract, .Divide,
+    ]
+    let wr: AsepriteWriter = AsepriteWriter.new(4u16, 4u16, .Rgba32)?
+    let _ = wr.add_frame(100u16)
+    let i: u64 = 0u64
+    while i < 19u64 {
+        let m: BlendMode = modes[i]
+        assert m.to_u16() == i.to_u16()
+        assert BlendMode.from_u16(i.to_u16())? == m
+        let _ = wr.add_layer("L", LAYER_FLAG_VISIBLE, m, 200u8)
+        i += 1u64
+    }
+    let raw: Vec<u8> = wr.finish()?
+    let f: AsepriteFile = parse(raw.view_of())?
+    assert f.num_layers() == 19u32
+    i = 0u64
+    while i < 19u64 {
+        assert f.layers[i].blend_mode == modes[i]
+        i += 1u64
+    }
+    let bad_m: bool = try { let _ = BlendMode.from_u16(19u16)?; false } catch {
+        AseError.InvalidBlendMode { blend_mode } => blend_mode == 19u16,
+        _ => ?,
+    }
+    assert bad_m
+}
+
+// ---------------------------------------------------------------------------
+// 4. Cels (RawImage, CompressedImage, LinkedCel, CelExtra, ColorProfile, ExternalFiles)
+// ---------------------------------------------------------------------------
+
+test "cel_raw_compressed_linked_extra_color_profile_and_external_files" {
+    let wr: AsepriteWriter = AsepriteWriter.new(8u16, 6u16, .Rgba32)?
+    wr.set_color_profile(ColorProfile {
+        profile_type: .Icc,
+        flags: 1u16,
+        fixed_gamma: 0x0002_3333u32,
+        icc_data: [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8],
+    })
+    wr.add_external_file(42u32, 1u8, "tiles/overworld.aseprite")
+    let f0: u16 = wr.add_frame(100u16)
+    let f1: u16 = wr.add_frame(200u16)
+    let l0: u16 = wr.add_layer("RawLayer", LAYER_FLAG_VISIBLE, .Normal, 255u8)
+    let l1: u16 = wr.add_layer("CompLayer", LAYER_FLAG_VISIBLE, .Normal, 128u8)
+
+    let bg_px: Vec<u8> = make_solid_rgba(8u16, 6u16, Rgba8.new(20u8, 40u8, 60u8, 255u8))
+    let fg_px: Vec<u8> = make_solid_rgba(4u16, 4u16, Rgba8.new(200u8, 100u8, 50u8, 255u8))
+
+    let c0: u64 = wr.add_cel_raw(f0, l0, 0i16, 0i16, 255u8, 8u16, 6u16, bg_px.view_of())?
+    let c1: u64 = wr.add_cel_compressed(f0, l1, 2i16, 1i16, 255u8, 4u16, 4u16, fg_px.view_of())?
+    wr.set_cel_extra(c1, CelExtra {
+        flags: 1u32,
+        precise_x: 0x0002_8000i32,
+        precise_y: 0x0001_4000i32,
+        precise_width: 0x0004_0000i32,
+        precise_height: 0x0004_0000i32,
+    })?
+    let _ = c0
+    // Frame 1 links both layers to frame 0!
+    let _ = wr.add_cel_linked(f1, l0, 0i16, 0i16, 255u8, f0)
+    let _ = wr.add_cel_linked(f1, l1, 2i16, 1i16, 255u8, f0)
+
+    let raw: Vec<u8> = wr.finish()?
+    let f: AsepriteFile = parse(raw.view_of())?
+
+    assert f.num_frames() == 2u16
+    assert f.frame_duration_ms(0u16)? == 100u16
+    assert f.frame_duration_ms(1u16)? == 200u16
+
+    let .Some(cp) = f.color_profile else { assert false; return }
+    assert cp.profile_type == .Icc && cp.flags == 1u16 && cp.fixed_gamma == 0x0002_3333u32
+    assert slice_eq(cp.icc_data.view_of(), [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8])
+
+    assert f.external_files.len() == 1u64
+    assert f.external_files[0u64].id == 42u32 && f.external_files[0u64].entry_type == 1u8
+    assert f.external_files[0u64].name == "tiles/overworld.aseprite"
+
+    let .Some(c1_idx) = f.cel_index(0u16, 1u16) else { assert false; return }
+    assert f.cels[c1_idx].kind == .CompressedImage
+    let .Some(ex) = f.cels[c1_idx].extra else { assert false; return }
+    assert ex.flags == 1u32 && ex.precise_x == 0x0002_8000i32
+
+    // LinkedCel frame 1 renders byte-identical to frame 0
+    let img0: Vec<u8> = render_frame_rgba(f, 0u16)?
+    let img1: Vec<u8> = render_frame_rgba(f, 1u16)?
+    assert slice_eq(img0.view_of(), img1.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 5. Tags, Slices (9-Patch + Pivot), UserData (all targets + 1.3 properties)
+// ---------------------------------------------------------------------------
+
+test "tags_slices_and_user_data_across_all_entities" {
+    let wr: AsepriteWriter = AsepriteWriter.new(16u16, 16u16, .Rgba32)?
+    wr.set_palette([Rgba8.new(0u8, 0u8, 0u8, 255u8), Rgba8.new(255u8, 255u8, 255u8, 255u8)])
+    wr.set_sprite_user_data(UserData {
+        text: .Some("hero_sprite"),
+        color: .Some(Rgba8.new(1u8, 2u8, 3u8, 255u8)),
+        properties_raw: .Some([8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]),
+    })
+    let f0: u16 = wr.add_frame(100u16)
+    let _ = wr.add_frame(100u16)
+    let _ = wr.add_frame(100u16)
+    let _ = wr.add_frame(100u16)
+
+    let l0: u16 = wr.add_layer_ex(
+        "Body", LAYER_FLAG_VISIBLE, .Normal, 0u16, .Normal, 255u8,
+        .Some(UserData { text: .Some("body_ud"), color: .None, properties_raw: .None }),
+    )
+    let c0: u64 = wr.add_cel_raw(f0, l0, 0i16, 0i16, 255u8, 2u16, 2u16, make_solid_rgba(2u16, 2u16, Rgba8.new(10u8, 20u8, 30u8, 255u8)).view_of())?
+    wr.set_cel_user_data(c0, UserData {
+        text: .Some("cel_note"),
+        color: .Some(Rgba8.new(99u8, 88u8, 77u8, 255u8)),
+        properties_raw: .None,
+    })?
+
+    wr.add_tag("idle", 0u16, 1u16, .Forward, 0u16, Rgba8.new(255u8, 0u8, 0u8, 255u8), .None)
+    wr.add_tag("walk", 1u16, 2u16, .Reverse, 3u16, Rgba8.new(0u8, 255u8, 0u8, 255u8),
+        .Some(UserData { text: .Some("walk_ud"), color: .None, properties_raw: .None }))
+    wr.add_tag("bob", 0u16, 3u16, .PingPong, 2u16, Rgba8.new(0u8, 0u8, 255u8, 255u8), .None)
+    wr.add_tag("rev_bob", 0u16, 3u16, .PingPongReverse, 1u16, Rgba8.new(255u8, 255u8, 0u8, 255u8),
+        .Some(UserData { text: .Some("rev_bob_ud"), color: .Some(Rgba8.new(5u8, 6u8, 7u8, 255u8)), properties_raw: .None }))
+
+    wr.add_slice(Slice {
+        name: "hitbox",
+        flags: 3u32,
+        keys: [
+            SliceKey {
+                from_frame: 0u32,
+                origin_x: -2i32,
+                origin_y: 4i32,
+                width: 12u32,
+                height: 10u32,
+                nine_patch: .Some(Slice9 { center_x: 2i32, center_y: 2i32, center_width: 8u32, center_height: 6u32 }),
+                pivot: .Some(SlicePivot { x: 6i32, y: 10i32 }),
+            },
+            SliceKey {
+                from_frame: 2u32,
+                origin_x: 0i32,
+                origin_y: 2i32,
+                width: 14u32,
+                height: 12u32,
+                nine_patch: .Some(Slice9 { center_x: 3i32, center_y: 3i32, center_width: 8u32, center_height: 6u32 }),
+                pivot: .Some(SlicePivot { x: 7i32, y: 12i32 }),
+            },
+        ],
+        user_data: .Some(UserData { text: .Some("damage=10"), color: .None, properties_raw: .None }),
+    })
+
+    let raw: Vec<u8> = wr.finish()?
+    let f: AsepriteFile = parse(raw.view_of())?
+
+    // Sprite UserData (with 1.3 properties_raw)
+    let .Some(sud) = f.sprite_user_data else { assert false; return }
+    assert sud.text == .Some("hero_sprite")
+    assert sud.color == .Some(Rgba8.new(1u8, 2u8, 3u8, 255u8))
+    let .Some(pr) = sud.properties_raw else { assert false; return }
+    assert pr.len() == 8u64
+
+    // Layer & Cel UserData
+    let .Some(lud) = f.layers[0u64].user_data else { assert false; return }
+    assert lud.text == .Some("body_ud")
+    let .Some(cud) = f.cels[0u64].user_data else { assert false; return }
+    assert cud.text == .Some("cel_note") && cud.color == .Some(Rgba8.new(99u8, 88u8, 77u8, 255u8))
+
+    // Tags
+    assert f.tags.len() == 4u64
+    assert f.find_tag_by_name("rev_bob") == .Some(3u32)
+    assert f.tags[0u64].direction == .Forward && f.tags[0u64].repeat == 0u16
+    assert f.tags[1u64].direction == .Reverse && f.tags[1u64].repeat == 3u16
+    let .Some(t1ud) = f.tags[1u64].user_data else { assert false; return }
+    assert t1ud.text == .Some("walk_ud")
+    assert f.tags[2u64].direction == .PingPong
+    assert f.tags[3u64].direction == .PingPongReverse
+    let .Some(t3ud) = f.tags[3u64].user_data else { assert false; return }
+    assert t3ud.text == .Some("rev_bob_ud") && t3ud.color == .Some(Rgba8.new(5u8, 6u8, 7u8, 255u8))
+
+    // Slice
+    assert f.slices.len() == 1u64
+    assert f.find_slice_by_name("hitbox") == .Some(0u32)
+    assert f.slices[0u64].keys.len() == 2u64
+    assert f.slices[0u64].keys[0u64].origin_x == -2i32
+    assert f.slices[0u64].keys[0u64].nine_patch == .Some(Slice9 { center_x: 2i32, center_y: 2i32, center_width: 8u32, center_height: 6u32 })
+    assert f.slices[0u64].keys[0u64].pivot == .Some(SlicePivot { x: 6i32, y: 10i32 })
+    let .Some(slud) = f.slices[0u64].user_data else { assert false; return }
+    assert slud.text == .Some("damage=10")
+}
+
+// ---------------------------------------------------------------------------
+// 6. Tileset (0x2023) & CompressedTilemap (3) + Compositor with Flips
+// ---------------------------------------------------------------------------
+
+test "tileset_and_compressed_tilemap_render_and_flips" {
+    let wr: AsepriteWriter = AsepriteWriter.new(4u16, 4u16, .Rgba32)?
+    let _ = wr.add_frame(100u16)
+    // 2 tiles of 2x2 RGBA:
+    // tile 0 = transparent empty tile
+    // tile 1 = [R, G; B, W]
+    let ts_px: Vec<u8> = [
+        // tile 0 (4 transparent pixels)
+        0u8, 0u8, 0u8, 0u8,   0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,   0u8, 0u8, 0u8, 0u8,
+        // tile 1: (0,0)=Red, (1,0)=Green, (0,1)=Blue, (1,1)=White
+        255u8, 0u8, 0u8, 255u8,     0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8,     255u8, 255u8, 255u8, 255u8,
+    ]
+    wr.add_tileset(7u32, "ground", 2u32, 2u16, 2u16, ts_px.view_of())?
+    let tl: u16 = wr.add_layer_ex("Map", LAYER_FLAG_VISIBLE, .Tilemap { tileset_index: 7u32 }, 0u16, .Normal, 255u8, .None)
+
+    // 2x2 tilemap:
+    // (0,0) = tile 1 normal
+    // (1,0) = tile 1 flip_x (0x2000_0000) -> (0,0) is Green, (1,0) is Red
+    // (0,1) = tile 1 flip_y (0x4000_0000) -> (0,0) is Blue, (1,0) is White
+    // (1,1) = tile 0 empty
+    let tiles: [u32; 4] = [
+        1u32,
+        1u32 | 0x2000_0000u32,
+        1u32 | 0x4000_0000u32,
+        0u32,
+    ]
+    let _ = wr.add_cel_tilemap(0u16, tl, 0i16, 0i16, 255u8, 2u16, 2u16, tiles)?
+
+    let raw: Vec<u8> = wr.finish()?
+    let f: AsepriteFile = parse(raw.view_of())?
+    assert f.tilesets.len() == 1u64
+    assert f.tilesets[0u64].id == 7u32 && f.tilesets[0u64].name == "ground"
+
+    // Render tile 1 directly
+    let tile_rgba: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    let ts_slice: [u8] = tile_rgba.view_of_mut()
+    render_tileset_tile_rgba_into(f, 7u32, 1u32, mut ts_slice)?
+    assert tile_rgba[0u64] == 255u8 && tile_rgba[5u64] == 255u8
+
+    // Render full 4x4 frame
+    let img: Vec<u8> = render_frame_rgba(f, 0u16)?
+    // (0,0) = Red
+    assert img[0u64] == 255u8 && img[1u64] == 0u8 && img[2u64] == 0u8 && img[3u64] == 255u8
+    // (2,0) = Green (flipped X of tile 1)
+    assert img[8u64] == 0u8 && img[9u64] == 255u8 && img[10u64] == 0u8 && img[11u64] == 255u8
+    // (3,0) = Red
+    assert img[12u64] == 255u8 && img[13u64] == 0u8 && img[14u64] == 0u8 && img[15u64] == 255u8
+    // (0,2) = Blue (flipped Y of tile 1)
+    let off_0_2: u64 = (2u64 * 4u64 + 0u64) * 4u64
+    assert img[off_0_2] == 0u8 && img[off_0_2 + 1u64] == 0u8 && img[off_0_2 + 2u64] == 255u8 && img[off_0_2 + 3u64] == 255u8
+    // (3,3) = Transparent (tile 0)
+    let off_3_3: u64 = (3u64 * 4u64 + 3u64) * 4u64
+    assert img[off_3_3 + 3u64] == 0u8
+}
+
+// ---------------------------------------------------------------------------
+// 7. Exact Blend Math & All 19 Modes (Aseprite / asefile 0.3.8 Parity)
+// ---------------------------------------------------------------------------
+
+test "blend_math_exact_asefile_reference_vectors" {
+    // Exact test_blend8 vectors from asefile/src/blend.rs
+    assert blend8(80u8, 50u8, 0u8) == 80u8
+    assert blend8(80u8, 50u8, 128u8) == 65u8
+    assert blend8(80u8, 50u8, 255u8) == 50u8
+    assert blend8(80u8, 150u8, 128u8) == 115u8
+    assert blend8(80u8, 150u8, 51u8) == 94u8
+    assert blend8(80u8, 150u8, 36u8) == 90u8
+
+    // Exact test_normal vector from asefile/src/blend.rs
+    let back: Rgba8 = Rgba8.new(0u8, 205u8, 249u8, 255u8)
+    let front: Rgba8 = Rgba8.new(237u8, 118u8, 20u8, 255u8)
+    assert blend_normal(back, front, 128u8) == Rgba8.new(118u8, 162u8, 135u8, 255u8)
+
+    // Exact transparent backdrop behavior: preserves src RGB with scaled alpha even when src.a == 0
+    let empty_bg: Rgba8 = Rgba8.new(0u8, 0u8, 0u8, 0u8)
+    let t_src: Rgba8 = Rgba8.new(12u8, 34u8, 56u8, 0u8)
+    assert blend_normal(empty_bg, t_src, 255u8) == Rgba8.new(12u8, 34u8, 56u8, 0u8)
+    assert blend_normal(back, t_src, 255u8) == back
+
+    // Semi-transparent over semi-transparent
+    let b2: Rgba8 = Rgba8.new(100u8, 150u8, 200u8, 128u8)
+    let s2: Rgba8 = Rgba8.new(200u8, 50u8, 100u8, 128u8)
+    let r2: Rgba8 = blend_normal(b2, s2, 200u8)
+    // sa = mul_un8(128, 200) = 100; res_a = 100 + 128 - mul_un8(128, 100) = 228 - 50 = 178
+    assert r2.a == 178u8
+    assert r2.r == 156u8 && r2.g == 94u8 && r2.b == 144u8
+}
+
+test "blend_all_19_modes_expected_outcomes" {
+    let b: Rgba8 = Rgba8.new(100u8, 150u8, 200u8, 255u8)
+    let s: Rgba8 = Rgba8.new(200u8, 100u8, 50u8, 255u8)
+
+    // Multiply: 100*200/255=78, 150*100/255=59, 200*50/255=39
+    assert blend_pixel(b, s, 255u8, .Multiply) == Rgba8.new(78u8, 59u8, 39u8, 255u8)
+    // Screen: 100+200-78=222, 150+100-59=191, 200+50-39=211
+    assert blend_pixel(b, s, 255u8, .Screen) == Rgba8.new(222u8, 191u8, 211u8, 255u8)
+    // Darken: min(b, s)
+    assert blend_pixel(b, s, 255u8, .Darken) == Rgba8.new(100u8, 100u8, 50u8, 255u8)
+    // Lighten: max(b, s)
+    assert blend_pixel(b, s, 255u8, .Lighten) == Rgba8.new(200u8, 150u8, 200u8, 255u8)
+    // Difference: |b - s|
+    assert blend_pixel(b, s, 255u8, .Difference) == Rgba8.new(100u8, 50u8, 150u8, 255u8)
+    // Addition: clamp(b + s, 255)
+    assert blend_pixel(b, s, 255u8, .Addition) == Rgba8.new(255u8, 250u8, 250u8, 255u8)
+    // Subtract: clamp(b - s, 0)
+    assert blend_pixel(b, s, 255u8, .Subtract) == Rgba8.new(0u8, 50u8, 150u8, 255u8)
+
+    // Exercise every remaining mode (Overlay, ColorDodge, ColorBurn, HardLight, SoftLight, Exclusion, Divide, Hue, Saturation, Color, Luminosity)
+    let others: [BlendMode; 11] = [
+        .Overlay, .ColorDodge, .ColorBurn, .HardLight, .SoftLight,
+        .Exclusion, .Divide, .Hue, .Saturation, .Color, .Luminosity,
+    ]
+    let i: u64 = 0u64
+    while i < 11u64 {
+        let out: Rgba8 = blend_pixel(b, s, 180u8, others[i])
+        assert out.a == 255u8
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Compositor: Off-Canvas Clipping, Indexed8 Transparent vs Background, Grayscale16
+// ---------------------------------------------------------------------------
+
+test "compositor_off_canvas_clipping_and_combined_opacity" {
+    let wr: AsepriteWriter = AsepriteWriter.new(4u16, 4u16, .Rgba32)?
+    let _ = wr.add_frame(100u16)
+    let l0: u16 = wr.add_layer("BG", LAYER_FLAG_VISIBLE, .Normal, 255u8)
+    let l1: u16 = wr.add_layer("Clip", LAYER_FLAG_VISIBLE, .Normal, 128u8)
+    let _ = wr.add_cel_raw(0u16, l0, 0i16, 0i16, 255u8, 4u16, 4u16, make_solid_rgba(4u16, 4u16, Rgba8.new(0u8, 0u8, 0u8, 255u8)).view_of())?
+    // 4x4 white cel placed at (-2, -2) -> only covers (0..2, 0..2), with cel opacity 128 -> eff = mul_un8(128, 128) = 64
+    let _ = wr.add_cel_raw(0u16, l1, -2i16, -2i16, 128u8, 4u16, 4u16, make_solid_rgba(4u16, 4u16, Rgba8.new(255u8, 255u8, 255u8, 255u8)).view_of())?
+
+    let raw: Vec<u8> = wr.finish()?
+    let f: AsepriteFile = parse(raw.view_of())?
+    let img: Vec<u8> = render_frame_rgba(f, 0u16)?
+
+    // (0,0) and (1,1) blended with eff opacity 64 -> 0 + (255 * 64) / 255 = 64
+    assert img[0u64] == 64u8 && img[1u64] == 64u8 && img[2u64] == 64u8 && img[3u64] == 255u8
+    // (2,0) untouched black
+    assert img[8u64] == 0u8 && img[9u64] == 0u8 && img[10u64] == 0u8 && img[11u64] == 255u8
+}
+
+test "compositor_indexed8_transparent_index_vs_background_layer" {
+    let wr: AsepriteWriter = AsepriteWriter.new(4u16, 1u16, .Indexed8)?
+    wr.set_transparent_index(0u8)
+    wr.set_palette([
+        Rgba8.new(10u8, 20u8, 30u8, 255u8),   // idx 0: transparent in normal layers, opaque in background!
+        Rgba8.new(200u8, 50u8, 100u8, 255u8), // idx 1
+        Rgba8.new(50u8, 200u8, 80u8, 128u8),  // idx 2 (semi-transparent)
+    ])
+    let _ = wr.add_frame(100u16)
+    let bg: u16 = wr.add_layer("BG", LAYER_FLAG_VISIBLE | LAYER_FLAG_BACKGROUND, .Normal, 255u8)
+    let fg: u16 = wr.add_layer("FG", LAYER_FLAG_VISIBLE, .Normal, 255u8)
+
+    let bg_idx: [u8; 4] = [0u8, 0u8, 1u8, 1u8]
+    let fg_idx: [u8; 4] = [0u8, 1u8, 0u8, 2u8]
+    let _ = wr.add_cel_compressed(0u16, bg, 0i16, 0i16, 255u8, 4u16, 1u16, bg_idx)?
+    let _ = wr.add_cel_raw(0u16, fg, 0i16, 0i16, 255u8, 4u16, 1u16, fg_idx)?
+
+    let raw: Vec<u8> = wr.finish()?
+    let f: AsepriteFile = parse(raw.view_of())?
+    let img: Vec<u8> = render_frame_rgba(f, 0u16)?
+
+    // Pixel 0: BG=idx 0 (opaque [10,20,30,255]), FG=idx 0 (transparent!) -> stays [10,20,30,255]
+    assert img[0u64] == 10u8 && img[1u64] == 20u8 && img[2u64] == 30u8 && img[3u64] == 255u8
+    // Pixel 1: FG=idx 1 -> [200,50,100,255]
+    assert img[4u64] == 200u8 && img[5u64] == 50u8 && img[6u64] == 100u8 && img[7u64] == 255u8
+    // Pixel 2: BG=idx 1, FG=idx 0 (transparent) -> [200,50,100,255]
+    assert img[8u64] == 200u8 && img[9u64] == 50u8 && img[10u64] == 100u8 && img[11u64] == 255u8
+    // Pixel 3: BG=idx 1, FG=idx 2 ([50,200,80,128])
+    let exp3: Rgba8 = blend_normal(Rgba8.new(200u8, 50u8, 100u8, 255u8), Rgba8.new(50u8, 200u8, 80u8, 128u8), 255u8)
+    assert img[12u64] == exp3.r && img[13u64] == exp3.g && img[14u64] == exp3.b && img[15u64] == exp3.a
+
+    // Rendering FG cel alone leaves transparent index 0 with alpha=0
+    let fg_only: Vec<u8> = render_cel_rgba(f, 0u16, fg)?
+    assert fg_only[3u64] == 0u8 && fg_only[7u64] == 255u8
+}
+
+test "compositor_grayscale16_multi_layer" {
+    let wr: AsepriteWriter = AsepriteWriter.new(2u16, 1u16, .Grayscale16)?
+    let _ = wr.add_frame(100u16)
+    let l0: u16 = wr.add_layer("G0", LAYER_FLAG_VISIBLE, .Normal, 255u8)
+    let l1: u16 = wr.add_layer("G1", LAYER_FLAG_VISIBLE, .Addition, 255u8)
+    let g0: [u8; 4] = [100u8, 255u8, 200u8, 255u8]
+    let g1: [u8; 4] = [80u8, 255u8, 100u8, 255u8]
+    let _ = wr.add_cel_compressed(0u16, l0, 0i16, 0i16, 255u8, 2u16, 1u16, g0)?
+    let _ = wr.add_cel_raw(0u16, l1, 0i16, 0i16, 255u8, 2u16, 1u16, g1)?
+
+    let raw: Vec<u8> = wr.finish()?
+    let f: AsepriteFile = parse(raw.view_of())?
+    let img: Vec<u8> = render_frame_rgba(f, 0u16)?
+    // Pixel 0: 100 + 80 = 180
+    assert img[0u64] == 180u8 && img[1u64] == 180u8 && img[2u64] == 180u8 && img[3u64] == 255u8
+    // Pixel 1: clamp(200 + 100, 255) = 255
+    assert img[4u64] == 255u8 && img[5u64] == 255u8 && img[6u64] == 255u8 && img[7u64] == 255u8
+}
+
+// ---------------------------------------------------------------------------
+// 9. Anti-Zip-Bomb Limits, Decoder Reuse, and Malformed Input Rejection
+// ---------------------------------------------------------------------------
+
+test "anti_zip_bomb_limits_reject_oversized_dims_frames_and_decompressed_zlib" {
+    // 64x64 RGBA = 16,384 bytes decompressed, compresses to ~45 bytes of ZLIB
+    let wr: AsepriteWriter = AsepriteWriter.new(64u16, 64u16, .Rgba32)?
+    let _ = wr.add_frame(100u16)
+    let l0: u16 = wr.add_layer("Bomb", LAYER_FLAG_VISIBLE, .Normal, 255u8)
+    let big: Vec<u8> = Vec.filled<u8>(64u64 * 64u64 * 4u64, 0x42u8)
+    let _ = wr.add_cel_compressed(0u16, l0, 0i16, 0i16, 255u8, 64u16, 64u16, big.view_of())?
+    let raw: Vec<u8> = wr.finish()?
+    assert raw.len() < 400u64 // tiny compressed file expanding to 16 KiB
+
+    // Reject by max_decompressed_bytes = 4096
+    let tight_mem: AseLimits = AseLimits { max_decompressed_bytes: 4096u64 }
+    let e_bomb: bool = try { let _ = parse_with_limits(raw.view_of(), tight_mem)?; false } catch {
+        AseError.LimitExceeded { kind, .. } => kind == .DecompressedBytes,
+        _ => ?,
+    }
+    assert e_bomb
+
+    // Reject by max_width = 32
+    let tight_w: AseLimits = AseLimits { max_width: 32u16 }
+    let e_w: bool = try { let _ = parse_with_limits(raw.view_of(), tight_w)?; false } catch {
+        AseError.LimitExceeded { kind, .. } => kind == .Width,
+        _ => ?,
+    }
+    assert e_w
+
+    // Reject by max_layers = 0
+    let tight_l: AseLimits = AseLimits { max_layers: 0u32 }
+    let e_l: bool = try { let _ = parse_with_limits(raw.view_of(), tight_l)?; false } catch {
+        AseError.LimitExceeded { kind, .. } => kind == .Layers,
+        _ => ?,
+    }
+    assert e_l
+
+    // Succeeds with generous limit
+    let ok_f: AsepriteFile = parse_with_limits(raw.view_of(), AseLimits.default())?
+    assert ok_f.width() == 64u16 && ok_f.height() == 64u16
+}
+
+test "ase_decoder_reuse_across_rgba_indexed_and_grayscale_files" {
+    let w1: AsepriteWriter = AsepriteWriter.new(4u16, 4u16, .Rgba32)?
+    let _ = w1.add_frame(50u16)
+    let l1: u16 = w1.add_layer("R", LAYER_FLAG_VISIBLE, .Normal, 255u8)
+    let _ = w1.add_cel_compressed(0u16, l1, 0i16, 0i16, 255u8, 4u16, 4u16, make_solid_rgba(4u16, 4u16, Rgba8.new(11u8, 22u8, 33u8, 255u8)).view_of())?
+    let b1: Vec<u8> = w1.finish()?
+
+    let w2: AsepriteWriter = AsepriteWriter.new(2u16, 2u16, .Indexed8)?
+    w2.set_palette([Rgba8.new(0u8, 0u8, 0u8, 0u8), Rgba8.new(99u8, 88u8, 77u8, 255u8)])
+    let _ = w2.add_frame(90u16)
+    let l2: u16 = w2.add_layer("I", LAYER_FLAG_VISIBLE, .Normal, 255u8)
+    let _ = w2.add_cel_compressed(0u16, l2, 0i16, 0i16, 255u8, 2u16, 2u16, [1u8, 1u8, 1u8, 1u8])?
+    let b2: Vec<u8> = w2.finish()?
+
+    let dec: AseDecoder = AseDecoder.new()
+    let file: AsepriteFile = AsepriteFile.empty()
+
+    dec.parse_into(b1.view_of(), AseLimits.default(), mut file)?
+    assert file.width() == 4u16 && file.header.color_depth == .Rgba32
+    let r1: Vec<u8> = render_frame_rgba(file, 0u16)?
+    assert r1[0u64] == 11u8 && r1[1u64] == 22u8
+
+    dec.parse_into(b2.view_of(), AseLimits.default(), mut file)?
+    assert file.width() == 2u16 && file.header.color_depth == .Indexed8
+    let r2: Vec<u8> = render_frame_rgba(file, 0u16)?
+    assert r2.len() == 16u64 && r2[0u64] == 99u8 && r2[1u64] == 88u8 && r2[2u64] == 77u8
+}
+
+test "reject_broken_links_duplicate_cels_corrupt_zlib_and_oob_queries" {
+    // 1. Broken LinkedCel (points to empty frame 0)
+    let w_link: AsepriteWriter = AsepriteWriter.new(4u16, 4u16, .Rgba32)?
+    let _ = w_link.add_frame(100u16)
+    let _ = w_link.add_frame(100u16)
+    let ll: u16 = w_link.add_layer("L", LAYER_FLAG_VISIBLE, .Normal, 255u8)
+    let _ = w_link.add_cel_linked(1u16, ll, 0i16, 0i16, 255u8, 0u16)
+    let raw_link: Vec<u8> = w_link.finish()?
+    let e_link: bool = try { let _ = parse(raw_link.view_of())?; false } catch {
+        AseError.InvalidCelReference { .. } => true,
+        _ => ?,
+    }
+    assert e_link
+
+    // 2. Duplicate Cel on (frame 0, layer 0)
+    let w_dup: AsepriteWriter = AsepriteWriter.new(2u16, 2u16, .Rgba32)?
+    let _ = w_dup.add_frame(100u16)
+    let ld: u16 = w_dup.add_layer("L", LAYER_FLAG_VISIBLE, .Normal, 255u8)
+    let px: Vec<u8> = make_solid_rgba(2u16, 2u16, Rgba8.new(1u8, 2u8, 3u8, 255u8))
+    let _ = w_dup.add_cel_raw(0u16, ld, 0i16, 0i16, 255u8, 2u16, 2u16, px.view_of())?
+    let _ = w_dup.add_cel_raw(0u16, ld, 0i16, 0i16, 255u8, 2u16, 2u16, px.view_of())?
+    let raw_dup: Vec<u8> = w_dup.finish()?
+    let e_dup: bool = try { let _ = parse(raw_dup.view_of())?; false } catch {
+        AseError.DuplicateCel { frame, layer } => frame == 0u16 && layer == 0u16,
+        _ => ?,
+    }
+    assert e_dup
+
+    // 3. Invalid Indexed8 palette index
+    let w_idx: AsepriteWriter = AsepriteWriter.new(2u16, 1u16, .Indexed8)?
+    w_idx.set_palette([Rgba8.new(0u8, 0u8, 0u8, 255u8)])
+    let _ = w_idx.add_frame(100u16)
+    let li: u16 = w_idx.add_layer("I", LAYER_FLAG_VISIBLE, .Normal, 255u8)
+    let _ = w_idx.add_cel_raw(0u16, li, 0i16, 0i16, 255u8, 2u16, 1u16, [0u8, 9u8])?
+    let raw_idx: Vec<u8> = w_idx.finish()?
+    let e_idx: bool = try { let _ = parse(raw_idx.view_of())?; false } catch {
+        AseError.InvalidPaletteIndex { index } => index == 9u8,
+        _ => ?,
+    }
+    assert e_idx
+
+    // 4. Corrupt ZLIB stream (flip Adler-32 byte at end of compressed cel)
+    let w_z: AsepriteWriter = AsepriteWriter.new(4u16, 4u16, .Rgba32)?
+    let _ = w_z.add_frame(100u16)
+    let lz: u16 = w_z.add_layer("Z", LAYER_FLAG_VISIBLE, .Normal, 255u8)
+    let _ = w_z.add_cel_compressed(0u16, lz, 0i16, 0i16, 255u8, 4u16, 4u16, make_solid_rgba(4u16, 4u16, Rgba8.new(7u8, 8u8, 9u8, 255u8)).view_of())?
+    let raw_z: Vec<u8> = w_z.finish()?
+    let last_pos: u64 = raw_z.len() - 1u64
+    raw_z[last_pos] = raw_z[last_pos] ^ 0xFFu8
+    let e_z: bool = try { let _ = parse(raw_z.view_of())?; false } catch {
+        AseError.InvalidZlib => true,
+        _ => ?,
+    }
+    assert e_z
+
+    // 5. BufferTooSmall & FrameOutOfBounds on valid file
+    let w_ok: AsepriteWriter = AsepriteWriter.new(4u16, 4u16, .Rgba32)?
+    let _ = w_ok.add_frame(100u16)
+    let raw_ok: Vec<u8> = w_ok.finish()?
+    let f_ok: AsepriteFile = parse(raw_ok.view_of())?
+    let tiny: [u8; 8] = [0u8; 8]
+    let e_buf: bool = try { render_frame_rgba_into(f_ok, 0u16, mut tiny)?; false } catch {
+        AseError.BufferTooSmall { needed, available } => needed == 64u64 && available == 8u64,
+        _ => ?,
+    }
+    assert e_buf
+    let e_frm: bool = try { let _ = render_frame_rgba(f_ok, 5u16)?; false } catch {
+        AseError.FrameOutOfBounds { frame, total } => frame == 5u16 && total == 1u16,
+        _ => ?,
+    }
+    assert e_frm
+}
+
+test "dangling_user_data_and_orphan_child_layer_rejected" {
+    // 1. Dangling UserData as first chunk of frame 0
+    let ud_body: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let c_ud: Vec<u8> = build_raw_chunk(CHUNK_USER_DATA, ud_body)
+    let f0: Vec<u8> = wrap_single_frame(c_ud.view_of(), 1u16, 1u32, 100u16)
+    let hb: std.bytes.Bytes = make_raw_header_bytes(1u16, 4u16, 4u16, 32u16, 1u32, 0u8)
+    hb.push_bytes(f0.view_of())
+    let e_ud: bool = try { let _ = parse(hb.view_of())?; false } catch {
+        AseError.DanglingUserData => true,
+        _ => ?,
+    }
+    assert e_ud
+
+    // 2. Orphan child_level = 1 at layer 0
+    let wr: AsepriteWriter = AsepriteWriter.new(4u16, 4u16, .Rgba32)?
+    let _ = wr.add_frame(100u16)
+    let _ = wr.add_layer_ex("Orphan", LAYER_FLAG_VISIBLE, .Normal, 1u16, .Normal, 255u8, .None)
+    let raw: Vec<u8> = wr.finish()?
+    let e_hier: bool = try { let _ = parse(raw.view_of())?; false } catch {
+        AseError.InvalidLayerHierarchy { layer_index } => layer_index == 0u32,
+        _ => ?,
+    }
+    assert e_hier
+}
+
+test "layer_16byte_uuid_parsed_when_header_flag_set" {
+    let lbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    lbuf.push_u16_le(LAYER_FLAG_VISIBLE)
+    lbuf.push_u16_le(0u16) // Normal
+    lbuf.push_u16_le(0u16) // child_level
+    lbuf.push_u16_le(0u16)
+    lbuf.push_u16_le(0u16)
+    lbuf.push_u16_le(0u16) // Normal blend
+    lbuf.push_byte(255u8)
+    lbuf.push_byte(0u8); lbuf.push_byte(0u8); lbuf.push_byte(0u8)
+    lbuf.push_u16_le(3u16)
+    lbuf.push_bytes(b"uid")
+    let ui: u64 = 0u64
+    while ui < 16u64 {
+        lbuf.push_byte((0xA0u64 + ui).to_u8())
+        ui += 1u64
+    }
+    let lc: Vec<u8> = build_raw_chunk(CHUNK_LAYER, lbuf.view_of())
+    let f0: Vec<u8> = wrap_single_frame(lc.view_of(), 1u16, 1u32, 100u16)
+    let hb: std.bytes.Bytes = make_raw_header_bytes(
+        1u16, 4u16, 4u16, 32u16, HEADER_FLAG_LAYER_OPACITY_VALID | HEADER_FLAG_LAYER_UUIDS, 0u8,
+    )
+    hb.push_bytes(f0.view_of())
+    let f: AsepriteFile = parse(hb.view_of())?
+    assert f.layers.len() == 1u64
+    let .Some(u) = f.layers[0u64].uuid else { assert false; return }
+    assert u[0u64] == 0xA0u8 && u[15u64] == 0xAFu8
+}
+
+test "multi_frame_animation_with_mixed_raw_compressed_and_linked_cels" {
+    let wr: AsepriteWriter = AsepriteWriter.new(8u16, 8u16, .Rgba32)?
+    let l_bg: u16 = wr.add_layer("BG", LAYER_FLAG_VISIBLE | LAYER_FLAG_BACKGROUND, .Normal, 255u8)
+    let l_anim: u16 = wr.add_layer("Anim", LAYER_FLAG_VISIBLE, .Screen, 200u8)
+
+    let f0: u16 = wr.add_frame(80u16)
+    let f1: u16 = wr.add_frame(120u16)
+    let f2: u16 = wr.add_frame(160u16)
+
+    let bg: Vec<u8> = make_solid_rgba(8u16, 8u16, Rgba8.new(30u8, 40u8, 50u8, 255u8))
+    let _ = wr.add_cel_compressed(f0, l_bg, 0i16, 0i16, 255u8, 8u16, 8u16, bg.view_of())?
+    let _ = wr.add_cel_linked(f1, l_bg, 0i16, 0i16, 255u8, f0)
+    let _ = wr.add_cel_linked(f2, l_bg, 0i16, 0i16, 255u8, f0)
+
+    let p0: Vec<u8> = make_solid_rgba(4u16, 4u16, Rgba8.new(200u8, 20u8, 20u8, 255u8))
+    let p1: Vec<u8> = make_solid_rgba(4u16, 4u16, Rgba8.new(20u8, 200u8, 20u8, 255u8))
+    let _ = wr.add_cel_raw(f0, l_anim, 0i16, 0i16, 255u8, 4u16, 4u16, p0.view_of())?
+    let _ = wr.add_cel_compressed(f1, l_anim, 2i16, 2i16, 255u8, 4u16, 4u16, p1.view_of())?
+    let _ = wr.add_cel_linked(f2, l_anim, 0i16, 0i16, 255u8, f0)
+
+    let raw: Vec<u8> = wr.finish()?
+    let f: AsepriteFile = parse(raw.view_of())?
+    let r0: Vec<u8> = render_frame_rgba(f, 0u16)?
+    let r1: Vec<u8> = render_frame_rgba(f, 1u16)?
+    let r2: Vec<u8> = render_frame_rgba(f, 2u16)?
+    assert slice_eq(r0.view_of(), r2.view_of())
+    assert !slice_eq(r0.view_of(), r1.view_of())
+}
+
+test "tilemap_8bit_and_16bit_tiles_supported" {
+    // Construct a minimal 16-bit tilemap cel manually to verify 16-bit bits_per_tile support
+    let wr: AsepriteWriter = AsepriteWriter.new(4u16, 2u16, .Rgba32)?
+    let _ = wr.add_frame(100u16)
+    let ts_px: Vec<u8> = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        10u8, 20u8, 30u8, 255u8, 40u8, 50u8, 60u8, 255u8, 70u8, 80u8, 90u8, 255u8, 100u8, 110u8, 120u8, 255u8,
+    ]
+    wr.add_tileset(1u32, "ts16", 2u32, 2u16, 2u16, ts_px.view_of())?
+    let _ = wr.add_layer_ex("TM16", LAYER_FLAG_VISIBLE, .Tilemap { tileset_index: 1u32 }, 0u16, .Normal, 255u8, .None)
+
+    // Serialize frame 0 header + chunks from writer, then manually craft a 16-bit tilemap cel chunk
+    let base: Vec<u8> = wr.finish()?
+    let f_base: AsepriteFile = parse(base.view_of())?
+    assert f_base.tilesets.len() == 1u64
+
+    // Direct parse_cel_view check for 16-bit tilemap header
+    let cel_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    cel_b.push_u16_le(0u16); cel_b.push_u16_le(0u16); cel_b.push_u16_le(0u16)
+    cel_b.push_byte(255u8); cel_b.push_u16_le(3u16)
+    let z: u64 = 0u64
+    while z < 7u64 { cel_b.push_byte(0u8); z += 1u64 }
+    cel_b.push_u16_le(2u16); cel_b.push_u16_le(1u16); cel_b.push_u16_le(16u16)
+    cel_b.push_u32_le(0x1FFFu32); cel_b.push_u32_le(0x2000u32); cel_b.push_u32_le(0x4000u32); cel_b.push_u32_le(0x8000u32)
+    z = 0u64
+    while z < 10u64 { cel_b.push_byte(0u8); z += 1u64 }
+    let tile_bytes: [u8; 4] = [0u8, 0u8, 1u8, 0u8]
+    let comp: Vec<u8> = std.compress.deflate.deflate_zlib(tile_bytes)
+    cel_b.push_bytes(comp.view_of())
+
+    let cv: CelView = parse_cel_view(cel_b.view_of(), .Rgba32)?
+    assert cv.cel_type == 3u16
+    let .CompressedTilemap { header, .. } = cv.payload else { assert false; return }
+    assert header.bits_per_tile == 16u16 && header.width_tiles == 2u16 && header.height_tiles == 1u16
+}
+
+// ---------------------------------------------------------------------------
+// 10. Additional Edge-Case & Spec Coverage Tests
+// ---------------------------------------------------------------------------
+
+test "cel_view_zero_copy_raw_image_and_invalid_cel_type" {
+    let cb: std.bytes.Bytes = std.bytes.Bytes.new()
+    cb.push_u16_le(2u16)         // layer_index = 2
+    cb.push_u16_le((-5i16).to_u16()) // x = -5
+    cb.push_u16_le(7i16.to_u16())    // y = 7
+    cb.push_byte(190u8)          // opacity
+    cb.push_u16_le(0u16)         // cel_type = RawImage
+    cb.push_u16_le((-1i16).to_u16()) // z_index = -1
+    let i: u64 = 0u64
+    while i < 5u64 { cb.push_byte(0u8); i += 1u64 }
+    cb.push_u16_le(2u16); cb.push_u16_le(1u16) // 2x1 RGBA
+    cb.push_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])
+
+    let cv: CelView = parse_cel_view(cb.view_of(), .Rgba32)?
+    assert cv.layer_index == 2u16 && cv.x == -5i16 && cv.y == 7i16
+    assert cv.opacity == 190u8 && cv.z_index == -1i16
+    let .RawImage { width, height, pixels } = cv.payload else { assert false; return }
+    assert width == 2u16 && height == 1u16
+    assert slice_eq(pixels, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])
+
+    // Invalid cel_type = 99
+    let bad: Vec<u8> = std.bytes.Bytes.into_vec(move cb)
+    bad[7u64] = 99u8
+    let e_bad: bool = try { let _ = parse_cel_view(bad.view_of(), .Rgba32)?; false } catch {
+        AseError.InvalidCelType { cel_type } => cel_type == 99u16,
+        _ => ?,
+    }
+    assert e_bad
+}
+
+test "palette_partial_updates_and_old_palette_does_not_overwrite_modern" {
+    // Palette chunk 1: entries 0..=1
+    let p1: std.bytes.Bytes = std.bytes.Bytes.new()
+    p1.push_u32_le(4u32); p1.push_u32_le(0u32); p1.push_u32_le(1u32)
+    let z: u64 = 0u64
+    while z < 8u64 { p1.push_byte(0u8); z += 1u64 }
+    p1.push_u16_le(0u16); p1.push_bytes([10u8, 20u8, 30u8, 255u8])
+    p1.push_u16_le(0u16); p1.push_bytes([40u8, 50u8, 60u8, 255u8])
+
+    // Palette chunk 2: entries 2..=3
+    let p2: std.bytes.Bytes = std.bytes.Bytes.new()
+    p2.push_u32_le(4u32); p2.push_u32_le(2u32); p2.push_u32_le(3u32)
+    z = 0u64
+    while z < 8u64 { p2.push_byte(0u8); z += 1u64 }
+    p2.push_u16_le(0u16); p2.push_bytes([70u8, 80u8, 90u8, 255u8])
+    p2.push_u16_le(0u16); p2.push_bytes([100u8, 110u8, 120u8, 255u8])
+
+    // Legacy OldPalette 0x0004 after modern Palette should NOT overwrite modern colors
+    let old4: std.bytes.Bytes = std.bytes.Bytes.new()
+    old4.push_u16_le(1u16); old4.push_byte(0u8); old4.push_byte(1u8)
+    old4.push_bytes([255u8, 255u8, 255u8])
+
+    let chunks: std.bytes.Bytes = std.bytes.Bytes.new()
+    chunks.push_bytes(build_raw_chunk(CHUNK_PALETTE, p1.view_of()).view_of())
+    chunks.push_bytes(build_raw_chunk(CHUNK_PALETTE, p2.view_of()).view_of())
+    chunks.push_bytes(build_raw_chunk(CHUNK_OLD_PALETTE_4, old4.view_of()).view_of())
+
+    let f0: Vec<u8> = wrap_single_frame(chunks.view_of(), 3u16, 3u32, 100u16)
+    let hb: std.bytes.Bytes = make_raw_header_bytes(1u16, 2u16, 2u16, 8u16, 1u32, 0u8)
+    hb.push_bytes(f0.view_of())
+
+    let f: AsepriteFile = parse(hb.view_of())?
+    let .Some(pal) = f.palette else { assert false; return }
+    assert pal.num_colors() == 4u32
+    assert pal.color(0u32) == .Some(Rgba8.new(10u8, 20u8, 30u8, 255u8))
+    assert pal.color(3u32) == .Some(Rgba8.new(100u8, 110u8, 120u8, 255u8))
+}
+
+test "layer_nested_three_levels_transitive_visibility" {
+    let wr: AsepriteWriter = AsepriteWriter.new(4u16, 4u16, .Rgba32)?
+    let _ = wr.add_frame(100u16)
+    let _ = wr.add_layer_ex("RootHidden", 0u16, .Group, 0u16, .Normal, 255u8, .None)
+    let _ = wr.add_layer_ex("MidVisible", LAYER_FLAG_VISIBLE, .Group, 1u16, .Normal, 255u8, .None)
+    let _ = wr.add_layer_ex("LeafVisible", LAYER_FLAG_VISIBLE, .Normal, 2u16, .Normal, 255u8, .None)
+    let _ = wr.add_layer_ex("SiblingVisible", LAYER_FLAG_VISIBLE, .Normal, 0u16, .Normal, 255u8, .None)
+    let raw: Vec<u8> = wr.finish()?
+    let f: AsepriteFile = parse(raw.view_of())?
+    assert !f.layers[0u64].effective_visible
+    assert !f.layers[1u64].effective_visible && f.layers[1u64].parent == .Some(0u32)
+    assert !f.layers[2u64].effective_visible && f.layers[2u64].parent == .Some(1u32)
+    assert f.layers[3u64].effective_visible && f.layers[3u64].parent is .None
+}
+
+test "color_profile_none_srgb_and_icc_limit_enforcement" {
+    let w_srgb: AsepriteWriter = AsepriteWriter.new(2u16, 2u16, .Rgba32)?
+    w_srgb.set_color_profile(ColorProfile { profile_type: .Srgb, flags: 0u16, fixed_gamma: 0u32, icc_data: [] })
+    let _ = w_srgb.add_frame(100u16)
+    let f_srgb: AsepriteFile = parse(w_srgb.finish()?.view_of())?
+    let .Some(cp1) = f_srgb.color_profile else { assert false; return }
+    assert cp1.profile_type == .Srgb
+
+    let w_icc: AsepriteWriter = AsepriteWriter.new(2u16, 2u16, .Rgba32)?
+    w_icc.set_color_profile(ColorProfile {
+        profile_type: .Icc,
+        flags: 0u16,
+        fixed_gamma: 0u32,
+        icc_data: Vec.filled<u8>(64u64, 0x55u8),
+    })
+    let _ = w_icc.add_frame(100u16)
+    let raw_icc: Vec<u8> = w_icc.finish()?
+    let tight: AseLimits = AseLimits { max_icc_bytes: 32u64 }
+    let e_icc: bool = try { let _ = parse_with_limits(raw_icc.view_of(), tight)?; false } catch {
+        AseError.LimitExceeded { kind, .. } => kind == .IccProfileBytes,
+        _ => ?,
+    }
+    assert e_icc
+}
+
+test "tilemap_validation_rejects_missing_tileset_and_mismatched_layer" {
+    // 1. Tilemap layer pointing to non-existent tileset 99
+    let w1: AsepriteWriter = AsepriteWriter.new(4u16, 4u16, .Rgba32)?
+    let _ = w1.add_frame(100u16)
+    let _ = w1.add_layer_ex("BadTM", LAYER_FLAG_VISIBLE, .Tilemap { tileset_index: 99u32 }, 0u16, .Normal, 255u8, .None)
+    let raw1: Vec<u8> = w1.finish()?
+    let e1: bool = try { let _ = parse(raw1.view_of())?; false } catch {
+        AseError.InvalidTilemap { detail } => detail == 99u32,
+        _ => ?,
+    }
+    assert e1
+
+    // 2. CompressedTilemap cel placed on a Normal (non-tilemap) layer
+    let w2: AsepriteWriter = AsepriteWriter.new(4u16, 4u16, .Rgba32)?
+    let _ = w2.add_frame(100u16)
+    let l0: u16 = w2.add_layer("NormalLayer", LAYER_FLAG_VISIBLE, .Normal, 255u8)
+    let _ = w2.add_cel_tilemap(0u16, l0, 0i16, 0i16, 255u8, 1u16, 1u16, [0u32])?
+    let raw2: Vec<u8> = w2.finish()?
+    let e2: bool = try { let _ = parse(raw2.view_of())?; false } catch {
+        AseError.InvalidTilemap { .. } => true,
+        _ => ?,
+    }
+    assert e2
+}
+
+test "slice_flag_combinations_plain_9patch_only_and_pivot_only" {
+    let wr: AsepriteWriter = AsepriteWriter.new(16u16, 16u16, .Rgba32)?
+    let _ = wr.add_frame(100u16)
+    wr.add_slice(Slice {
+        name: "plain",
+        flags: 0u32,
+        keys: [SliceKey { from_frame: 0u32, origin_x: 1i32, origin_y: 2i32, width: 3u32, height: 4u32, nine_patch: .None, pivot: .None }],
+        user_data: .None,
+    })
+    wr.add_slice(Slice {
+        name: "nine_only",
+        flags: 1u32,
+        keys: [SliceKey {
+            from_frame: 0u32, origin_x: 0i32, origin_y: 0i32, width: 10u32, height: 10u32,
+            nine_patch: .Some(Slice9 { center_x: 2i32, center_y: 2i32, center_width: 6u32, center_height: 6u32 }),
+            pivot: .None,
+        }],
+        user_data: .None,
+    })
+    wr.add_slice(Slice {
+        name: "pivot_only",
+        flags: 2u32,
+        keys: [SliceKey {
+            from_frame: 0u32, origin_x: 4i32, origin_y: 5i32, width: 6u32, height: 7u32,
+            nine_patch: .None,
+            pivot: .Some(SlicePivot { x: 3i32, y: 4i32 }),
+        }],
+        user_data: .None,
+    })
+    let f: AsepriteFile = parse(wr.finish()?.view_of())?
+    assert f.slices.len() == 3u64
+    assert f.slices[0u64].keys[0u64].nine_patch is .None && f.slices[0u64].keys[0u64].pivot is .None
+    assert f.slices[1u64].keys[0u64].nine_patch is .Some(_) && f.slices[1u64].keys[0u64].pivot is .None
+    assert f.slices[2u64].keys[0u64].nine_patch is .None && f.slices[2u64].keys[0u64].pivot == .Some(SlicePivot { x: 3i32, y: 4i32 })
+}

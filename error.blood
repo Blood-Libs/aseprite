@@ -1,0 +1,189 @@
+/// Zero-allocation error taxonomy (`AseError`), anti-zip-bomb `AseLimits`,
+/// checked integer arithmetic, and fast slice helpers for Aseprite (`.ase`/`.aseprite`).
+///
+/// Every error variant and `AseLimits` is `@derive(Copy, Eq, Show)` so zero-allocation
+/// streaming iterators and `@budget(max_heap_allocs: 0)` callers stay heap-free on both
+/// success and error paths.
+namespace aseprite
+
+/// All recoverable parsing, decoding, compositing, and writing errors for Aseprite files.
+@derive(Copy, Eq, Show)
+pub enum AseError {
+    /// Input buffer ended before the required byte count was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Checked arithmetic overflowed `u64` or format bounds.
+    IntegerOverflow
+    /// File header magic did not equal `0xA5E0`.
+    InvalidFileMagic { pub found: u16 }
+    /// Frame header magic did not equal `0xF1FA`.
+    InvalidFrameMagic { pub frame: u16, pub found: u16 }
+    /// Color depth was not `8` (Indexed), `16` (Grayscale), or `32` (RGBA).
+    InvalidColorDepth { pub depth: u16 }
+    /// Sprite width or height was zero.
+    InvalidDimensions { pub width: u16, pub height: u16 }
+    /// Frame byte length was smaller than the 16-byte frame header or exceeded file bounds.
+    InvalidFrameSize { pub frame: u16, pub size: u32 }
+    /// Chunk byte length was smaller than the 6-byte chunk header or exceeded frame bounds.
+    InvalidChunkSize { pub chunk_type: u16, pub size: u32 }
+    /// Layer type code was outside `0..=2`.
+    InvalidLayerType { pub layer_type: u16 }
+    /// Layer blend mode code was outside `0..=18`.
+    InvalidBlendMode { pub blend_mode: u16 }
+    /// Cel type code was outside `0..=3`.
+    InvalidCelType { pub cel_type: u16 }
+    /// Tag animation loop direction code was outside `0..=3`.
+    InvalidLoopDirection { pub direction: u8 }
+    /// Color profile type code was outside `0..=2`.
+    InvalidColorProfile { pub profile_type: u16 }
+    /// String payload inside a chunk was not valid UTF-8.
+    InvalidUtf8
+    /// Palette chunk header, index range, or 6-bit channel value was invalid.
+    InvalidPalette
+    /// Palette missing or pixel index referenced an undefined palette entry.
+    InvalidPaletteIndex { pub index: u8 }
+    /// Layer hierarchy (`child_level`) was malformed (orphan child or invalid nesting).
+    InvalidLayerHierarchy { pub layer_index: u32 }
+    /// Multiple cels occupied the same `(frame, layer)` cell.
+    DuplicateCel { pub frame: u16, pub layer: u16 }
+    /// Cel referenced an out-of-range `layer_index` or invalid `LinkedCel` target.
+    InvalidCelReference { pub frame: u16, pub layer: u16 }
+    /// Tilemap cel occurred on a non-tilemap layer, or used an unsupported `bits_per_tile` or missing tileset.
+    InvalidTilemap { pub detail: u32 }
+    /// UserData chunk appeared without a valid preceding owner chunk.
+    DanglingUserData
+    /// ZLIB/DEFLATE stream failed decompression, Adler-32 check, or decoded size mismatch.
+    InvalidZlib
+    /// Aseprite resource limit (`AseLimits`) was exceeded (anti-zip-bomb / DoS protection).
+    LimitExceeded { pub kind: LimitKind, pub value: u64, pub limit: u64 }
+    /// Requested frame index was out of range.
+    FrameOutOfBounds { pub frame: u16, pub total: u16 }
+    /// Requested layer index was out of range.
+    LayerOutOfBounds { pub layer: u16, pub total: u32 }
+    /// Caller-provided output buffer was smaller than required (`width * height * 4`).
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Writer received invalid dimensions, pixel lengths, or references.
+    InvalidWriterInput
+}
+
+/// Identifies which bound in `AseLimits` rejected an untrusted file.
+@derive(Copy, Eq, Show)
+pub enum LimitKind {
+    Width
+    Height
+    Frames
+    Layers
+    ChunksPerFrame
+    DecompressedBytes
+    Tags
+    Slices
+    SliceKeys
+    PaletteEntries
+    ExternalFiles
+    Tilesets
+    IccProfileBytes
+}
+
+/// Security and memory bounds enforced during Aseprite parsing (anti-zip-bomb protection).
+@derive(Copy, Eq, Show)
+pub struct AseLimits {
+    pub max_width: u16 = 16_384u16
+    pub max_height: u16 = 16_384u16
+    pub max_frames: u16 = 16_384u16
+    pub max_layers: u32 = 4_096u32
+    pub max_chunks_per_frame: u32 = 65_536u32
+    /// Maximum total decompressed bytes across all ZLIB cels/tilemaps/tilesets (and per-chunk cap).
+    pub max_decompressed_bytes: u64 = 67_108_864u64
+    pub max_tags: u32 = 4_096u32
+    pub max_slices: u32 = 4_096u32
+    pub max_slice_keys: u32 = 65_536u32
+    pub max_palette_entries: u32 = 65_536u32
+    pub max_external_files: u32 = 4_096u32
+    pub max_tilesets: u32 = 4_096u32
+    pub max_icc_bytes: u64 = 4_194_304u64
+}
+
+/// Default safe limits (16K × 16K canvas, 16K frames, 64 MiB max decompressed payload).
+pub fn AseLimits.default() -> AseLimits {
+    AseLimits {}
+}
+
+// ---------------------------------------------------------------------------
+// Checked Arithmetic & Fast Zero-Alloc Slice Helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { AseError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { AseError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+/// Zero-allocation byte slice equality.
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Fast zero-alloc byte fill using 64-bit word stores.
+@overflow(wrap)
+pub fn fill_bytes_fast(mut dst: [u8], value: u8) {
+    let n: u64 = dst.len()
+    let i: u64 = 0u64
+    if n >= 8u64 {
+        let word: u64 = value.to_u64() * 0x0101_0101_0101_0101u64
+        let end8: u64 = n - 8u64
+        while i <= end8 {
+            std.bytes.store_u64_le_slice(mut dst, i, word)
+            i += 8u64
+        }
+    }
+    while i < n {
+        dst[i] = value
+        i += 1u64
+    }
+}
+
+/// Fast zero-alloc RGBA32 pixel fill using 64-bit word stores.
+@overflow(wrap)
+pub fn fill_rgba_fast(mut dst: [u8], r: u8, g: u8, b: u8, a: u8) {
+    let n: u64 = dst.len()
+    let px: u32 = r.to_u32()
+        | (g.to_u32() << 8u32)
+        | (b.to_u32() << 16u32)
+        | (a.to_u32() << 24u32)
+    let px2: u64 = px.to_u64() | (px.to_u64() << 32u64)
+    let i: u64 = 0u64
+    if n >= 8u64 {
+        let end8: u64 = n - 8u64
+        while i <= end8 {
+            std.bytes.store_u64_le_slice(mut dst, i, px2)
+            i += 8u64
+        }
+    }
+    if i + 4u64 <= n {
+        std.bytes.store_u32_le_slice(mut dst, i, px)
+    }
+}
