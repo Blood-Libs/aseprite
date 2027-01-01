@@ -1,8 +1,18 @@
 # `aseprite` — Pure Blood Aseprite (`.ase` / `.aseprite`) Codec, Compositor & Writer
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/aseprite@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/aseprite/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/aseprite/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/aseprite@v0.1.0`
+> **Docs & Benchmarks:** [blood-libs.github.io/aseprite/](https://blood-libs.github.io/aseprite/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Compression & Integrity
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 4.210 ms | 6.246 ms | **Blood 1.48× faster** |
+| WASM32 `Oz` gz | 41.4 KiB | 47.4 KiB | -13% |
+| Native ELF / RSS | 256.7 KiB / 2404 KiB | 414.4 KiB / 2696 KiB | -38% ELF |
+| LLVM Tests | 33/33 passed (1.10s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, pure **Blood `v0.0.26`** binary codec, zero-allocation RGBA32 compositor, and canonical
 writer for **Aseprite (`.ase` / `.aseprite`)** pixel-art sprite and animation files, inspired by
