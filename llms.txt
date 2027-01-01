@@ -1,0 +1,28 @@
+# aseprite (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Aseprite (.ase/.aseprite) pixel-art sprite & animation binary codec: all chunks, RGBA32/Indexed8/Gray16, all 19 blend modes, pure ZLIB, compositor & AsepriteWriter
+
+- Version: v0.1.0
+- Package name: aseprite
+- Install: `blood pkg add github:Blood-Libs/aseprite@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Compression & Archives
+- Repository: https://github.com/Blood-Libs/aseprite
+- Docs: https://blood-libs.github.io/aseprite/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 4.210 ms vs Rust 6.246 ms (1.48x Rust/Blood)
+- WASM32: Blood 4.704 ms vs Rust 8.343 ms
+- Native ELF: Blood 256.7 KiB vs Rust 414.4 KiB (-38%)
+- Peak RSS: Blood 2404 KiB vs Rust 2696 KiB (-11%)
+
+## Modules (7 source files, 5841 LOC, 21 pub fn)
+- `chunk.blood` (343 LOC, 1 pub fn, 22 pub types)
+- `error.blood` (189 LOC, 5 pub fn, 3 pub types)
+- `header.blood` (189 LOC, 2 pub fn, 10 pub types)
+- `parser.blood` (1143 LOC, 2 pub fn, 1 pub types)
+- `render.blood` (903 LOC, 11 pub fn, 0 pub types)
+- `types.blood` (629 LOC, 0 pub fn, 32 pub types)
+- `writer.blood` (876 LOC, 0 pub fn, 1 pub types)
